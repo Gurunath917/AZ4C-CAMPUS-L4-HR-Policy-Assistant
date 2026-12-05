@@ -84,12 +84,14 @@ _QUESTION_STOP_ANCHORS = frozenset(
         "explain", "list", "show", "much", "many", "long", "often", "far",
         "does", "need", "needs", "needed", "required", "require", "allowed",
         "allow", "receive", "receives", "received", "take", "taken", "taking",
+        "provide", "provides", "provided", "provid", "entitle", "entitled", "entitlement",
         "pay", "paid", "paying", "cost", "costs", "price", "limit", "limits",
         "rate", "rates", "amount", "count", "counts", "number", "percentage",
         "percent", "minimum", "maximum", "max", "min", "length", "duration",
         "per", "year", "month", "week", "day", "days", "working", "calendar",
         "time", "timeframe", "date", "dates", "usually", "normally", "currently",
-        "current", "active", "actual", "available", "eligible", "qualify",
+        "immediately", "immediate", "current", "active", "actual", "available",
+        "eligible", "qualify",
         "apply", "covered", "cover", "covers", "policy", "policies", "rule",
         "rules", "handbook", "company", "employee", "employees", "staff",
         "work", "working", "rather", "instead", "between", "both", "part",
@@ -106,7 +108,7 @@ _QUESTION_STOP_ANCHORS = frozenset(
 # Terms excluded from unmatched-anchor checks that still carry useful sentence-scoring signal.
 _SENTENCE_SCORE_KEEP = frozenset(
     {
-        "year", "month", "week", "day", "days", "working", "calendar",
+        "year", "month", "week", "day", "days", "working", "calendar", "new",
         "pay", "paid", "cost", "costs", "salary", "amount", "limit", "limits",
         "percentage", "percent", "minimum", "maximum", "count", "receive",
     }
@@ -880,10 +882,8 @@ def _score_clause_sentences(
     for tok in list(q_set):
         q_set.update(_FALLBACK_SYNONYMS.get(tok, ()))
 
-    scoring_terms = {
-        t for t in q_set
-        if t not in _QUESTION_STOP_ANCHORS or t in _SENTENCE_SCORE_KEEP
-    }
+    topic_terms = {t for t in q_set if t not in _QUESTION_STOP_ANCHORS}
+    scoring_terms = topic_terms | {t for t in q_set if t in _SENTENCE_SCORE_KEEP}
     if not scoring_terms:
         scoring_terms = q_set
 
@@ -892,6 +892,9 @@ def _score_clause_sentences(
 
     scored: list[tuple[int, float]] = []
     for idx, (sent, toks) in enumerate(zip(sentences, sent_tokens)):
+        # Do not match a sentence solely via generic time/unit words when topic terms exist.
+        if topic_terms and not (topic_terms & toks):
+            continue
         overlap_terms = scoring_terms & toks
         if not overlap_terms:
             continue
@@ -997,7 +1000,7 @@ def _extract_sentence_fallback(
             selected_indices.append(next_idx + 1)
             covered |= set(sent_tokens[next_idx + 1]) & meaningful_q
 
-    selected_indices.sort()
+    # Keep selection priority order so the most directly relevant sentence appears first.
     combined = " ".join(sentences[i] for i in selected_indices[:3])
     if len(combined) >= 800:
         combined = " ".join(sentences[i] for i in selected_indices[:2])
@@ -1034,19 +1037,20 @@ def _query_targets_table(cleaned_query: str, section: HandbookSection) -> bool:
     return False
 
 
-def _fallback_meaningful_coverage(
+def _fallback_meaningful_grounding(
     cleaned_query: str,
     parsed: ParsedHandbook,
+    retriever: HandbookRetriever,
     top_section: HandbookSection,
-) -> tuple[float, int]:
-    """Measure meaningful query concept coverage and meaningful count in top_section."""
-    base_terms, _ = expand_query_terms(cleaned_query, parsed.abbreviations)
+) -> tuple[float, int, float]:
+    """Measure meaningful query concept coverage and topic-only BM25 in top_section."""
+    base_terms, expanded_terms = expand_query_terms(cleaned_query, parsed.abbreviations)
     meaningful = [
         t for t in dict.fromkeys(base_terms)
         if t not in _QUESTION_STOP_ANCHORS and not t.isdigit() and t not in _WORD_TO_NUMBER
     ]
     if not meaningful:
-        return 0.0, 0
+        return 0.0, 0, 0.0
 
     sec_tokens = set(
         tokenize(
@@ -1065,15 +1069,27 @@ def _fallback_meaningful_coverage(
             phrase_targets.update(phrase.split())
 
     matched = 0
+    topic_query_terms: list[str] = list(meaningful)
     for term in meaningful:
+        _, term_exp = expand_query_terms(term, parsed.abbreviations)
+        topic_query_terms.extend(term_exp)
+        topic_query_terms.extend(_FALLBACK_SYNONYMS.get(term, ()))
         if term in phrase_targets:
             matched += 1
             continue
-        _, term_exp = expand_query_terms(term, parsed.abbreviations)
         candidates = {term, *term_exp, *_FALLBACK_SYNONYMS.get(term, ())}
         if candidates & sec_tokens:
             matched += 1
-    return matched / len(meaningful), len(meaningful)
+
+    # Preserve phrase-level topic expansions (e.g. 'work from home' -> 'hybrid', 'medical' + 'certificate').
+    for exp_tok in expanded_terms:
+        if exp_tok not in base_terms and exp_tok not in _QUESTION_STOP_ANCHORS:
+            topic_query_terms.append(exp_tok)
+
+    topic_bm25 = retriever.score_bm25(list(dict.fromkeys(topic_query_terms))).get(
+        top_section.section_id, 0.0
+    )
+    return matched / len(meaningful), len(meaningful), topic_bm25
 
 
 def _conservative_fallback(
@@ -1096,10 +1112,20 @@ def _conservative_fallback(
         return _hr_fallback()
 
     fb_res = retrieval if fb_query == cleaned_query else retriever.retrieve(fb_query, top_k=5, include_cross_refs=False)
+    if fb_res.candidates:
+        top_sec = fb_res.candidates[0].section
     fb_diag = fb_res.diagnostics
-    meaningful_cov, meaningful_count = _fallback_meaningful_coverage(fb_query, parsed, top_sec)
-    bm25_meaningful = fb_diag.get("top_bm25", 0.0) / max(1, meaningful_count)
-    if max(fb_diag.get("coverage_ratio", 0.0), meaningful_cov) < 0.45 or max(fb_diag.get("bm25_per_term", 0.0), bm25_meaningful) < 2.0:
+    meaningful_cov, meaningful_count, meaningful_bm25 = _fallback_meaningful_grounding(
+        fb_query, parsed, retriever, top_sec
+    )
+    bm25_meaningful = meaningful_bm25 / max(1, meaningful_count)
+    if (
+        meaningful_count == 0
+        or meaningful_cov < 0.45
+        or meaningful_bm25 <= 0.0
+        or bm25_meaningful < 1.8
+        or max(fb_diag.get("bm25_per_term", 0.0), bm25_meaningful) < 2.0
+    ):
         return _hr_fallback()
 
     if _is_cross_section_multipart(fb_query, parsed, retriever, top_sec.section_id):

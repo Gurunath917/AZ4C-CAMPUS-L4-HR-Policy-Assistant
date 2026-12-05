@@ -344,3 +344,49 @@ def test_retrieval_calibration_and_method_comparison(real_retriever: HandbookRet
     assert hybrid_misses == [], f"Hybrid missed in top-5: {hybrid_misses}"
     assert hybrid_r5 == n
     assert hybrid_r1 / n >= 0.90
+
+
+def test_external_evaluation_retrieval_and_normalization(real_retriever: HandbookRetriever) -> None:
+    """Verifies normalization fixes, Rank-1 accuracy on external cases, and chapter-boost guards."""
+    # Annual/yearly, joiner/joining, and stopped 'provided' normalizations.
+    _, exp_annual = expand_query_terms(
+        "What is the annual earned leave entitlement?",
+        real_retriever.handbook.abbreviations,
+    )
+    assert "year" in exp_annual
+    assert tokenize("New joiners joining the company") == ["new", "join", "join", "company"]
+    assert tokenize("How many days are provided per year?") == ["days", "per", "year"]
+    assert "provid" not in real_retriever._idf and "provide" not in real_retriever._idf
+
+    cases = [
+        ("How many days of work from home can an employee take in a week?", "5.1"),
+        ("Can a new employee work from home immediately after joining the company?", "5.1"),
+        ("What is the office attendance rule for new joiners during their first four weeks?", "5.1"),
+        ("What is the annual earned leave entitlement of a confirmed employee?", "4.2"),
+        ("How many earned leave days are provided per year?", "4.2"),
+        ("What is the EL entitlement per year?", "4.2"),
+    ]
+    for query, expected_sec in cases:
+        res = real_retriever.retrieve(query, top_k=5, include_cross_refs=False)
+        top_ids = _top_ids(res)
+        assert top_ids[0] == expected_sec, (query, top_ids)
+
+    # Confirm Chapter 11 sections are not boosted into earned-leave queries by 'per year'.
+    res_el_year = real_retriever.retrieve("How many earned leave days are provided per year?", top_k=5)
+    assert "11.1" not in _top_ids(res_el_year)
+    assert "11.2" not in _top_ids(res_el_year)
+
+    res_el_abbr = real_retriever.retrieve("What is the EL entitlement per year?", top_k=5)
+    assert "11.1" not in _top_ids(res_el_abbr)
+    assert "11.2" not in _top_ids(res_el_abbr)
+
+    # Generic overlap on 'per', 'year', 'days', 'company', 'amount', 'cover' must not fire Chapter 11 boosts.
+    generic_boosts, generic_chapters = real_retriever._chapter_table_boosts(
+        tokenize("company amount cover days per year")
+    )
+    assert generic_boosts == {}
+    assert generic_chapters == {}
+
+    # Topic-specific insurance queries still retrieve Chapter 11 cleanly.
+    res_ins = real_retriever.retrieve("What is the group health insurance cover per year?", top_k=5)
+    assert res_ins.candidates[0].section.section_id == "11.1"

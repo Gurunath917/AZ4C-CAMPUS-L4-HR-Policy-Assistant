@@ -20,11 +20,11 @@ _STOPWORDS = frozenset(
         "by", "can", "could", "did", "do", "does", "for", "from", "get",
         "gets", "had", "has", "have", "how", "i", "if", "in", "into", "is",
         "it", "its", "many", "may", "me", "might", "much", "must", "my",
-        "of", "on", "or", "our", "please", "shall", "should", "so", "some",
-        "still", "than", "that", "the", "their", "them", "there", "these",
-        "they", "this", "those", "to", "us", "was", "we", "were", "what",
-        "when", "where", "which", "who", "whom", "whose", "why", "will",
-        "with", "would", "you", "your",
+        "of", "on", "or", "our", "please", "provide", "shall", "should",
+        "so", "some", "still", "than", "that", "the", "their", "them",
+        "there", "these", "they", "this", "those", "to", "us", "was", "we",
+        "were", "what", "when", "where", "which", "who", "whom", "whose",
+        "why", "will", "with", "would", "you", "your",
     }
 )
 
@@ -65,6 +65,8 @@ _WORD_SYNONYMS: dict[str, tuple[str, ...]] = {
     "switching": ("move", "apply"),
     "lodging": ("hotel",),
     "stipend": ("allowance",),
+    "annual": ("year",),
+    "yearly": ("year",),
 }
 
 _IRREGULAR_STEMS: dict[str, str] = {
@@ -109,7 +111,21 @@ _IRREGULAR_STEMS: dict[str, str] = {
     "confirmed": "confirm",
     "confirmation": "confirm",
     "probationary": "probation",
+    "joiner": "join",
+    "joiners": "join",
+    "provides": "provide",
+    "provided": "provide",
+    "providing": "provide",
 }
+
+_CHAPTER_TABLE_GENERIC_TOKENS = frozenset(
+    {
+        "per", "year", "years", "month", "months", "week", "weeks",
+        "day", "days", "company", "employee", "employees", "amount",
+        "cover", "covered", "pays", "pay", "up", "two", "one", "time",
+        "times", "annual", "you", "your", "rs", "inr", "limit",
+    }
+)
 
 _KEEP_TRAILING_S = frozenset(
     {"less", "loss", "pass", "class", "dress", "process", "access", "business", "address", "illness", "status", "bonus", "basis", "vs"}
@@ -258,8 +274,13 @@ def expand_query_terms(
     abbreviations: dict[str, str],
 ) -> tuple[list[str], list[str]]:
     """Return base content tokens and expanded tokens (Appendix B + conservative synonyms)."""
-    raw_tokens = tokenize(text, stem=False, drop_stopwords=True)
-    base_tokens = [_stem_token(t) for t in raw_tokens]
+    raw_candidates = tokenize(text, stem=False, drop_stopwords=True)
+    token_pairs = [
+        (raw_tok, _stem_token(raw_tok))
+        for raw_tok in raw_candidates
+        if _stem_token(raw_tok) not in _STOPWORDS
+    ]
+    base_tokens = [base_tok for _, base_tok in token_pairs]
 
     abbr_lookup = {k.lower(): v for k, v in abbreviations.items()}
     expanded: list[str] = list(base_tokens)
@@ -271,7 +292,7 @@ def expand_query_terms(
             for syn in syns:
                 expanded.append(_stem_token(syn))
 
-    for raw_tok, base_tok in zip(raw_tokens, base_tokens):
+    for raw_tok, base_tok in token_pairs:
         if raw_tok in abbr_lookup:
             for exp_tok in tokenize(abbr_lookup[raw_tok], stem=True, drop_stopwords=True):
                 expanded.append(exp_tok)
@@ -325,7 +346,10 @@ def _concept_coverage(
     matched_terms: tuple[str, ...],
 ) -> float:
     """Measure fraction of unique query concepts matched directly or via expansion."""
-    raw_tokens = tokenize(cleaned_query, stem=False, drop_stopwords=True)
+    raw_tokens = [
+        tok for tok in tokenize(cleaned_query, stem=False, drop_stopwords=True)
+        if _stem_token(tok) not in _STOPWORDS
+    ]
     if not raw_tokens:
         return 0.0
 
@@ -387,7 +411,7 @@ class HandbookRetriever:
         self._tfidf_idf: dict[str, float] = {}
 
         self._superseded_tokens: dict[str, tuple[set[str], set[str]]] = {}
-        self._chapter_table_routes: dict[str, list[tuple[set[str], str, HandbookChapter]]] = {}
+        self._chapter_table_routes: dict[str, list[tuple[set[str], set[str], str, HandbookChapter]]] = {}
 
         if self._num_docs > 0:
             self._build_bm25f_index()
@@ -506,12 +530,19 @@ class HandbookRetriever:
                 for s in chapter_secs
             }
 
-            routes: list[tuple[set[str], str, HandbookChapter]] = []
+            routes: list[tuple[set[str], set[str], str, HandbookChapter]] = []
             for table in chapter.intro_tables:
-                for row_str in table.to_row_strings():
+                header_tokens = set(tokenize(" ".join(table.headers)))
+                for row, row_str in zip(table.rows, table.to_row_strings()):
                     row_tokens = set(tokenize(row_str))
                     if not row_tokens:
                         continue
+                    cell_tokens = set(tokenize(" ".join(row)))
+                    topic_tokens = {
+                        t
+                        for t in (cell_tokens - header_tokens - _CHAPTER_TABLE_GENERIC_TOKENS)
+                        if not t.isdigit()
+                    }
                     best_sec_id = max(
                         sec_token_sets,
                         key=lambda sid: sum(
@@ -521,8 +552,8 @@ class HandbookRetriever:
                     overlap = sum(
                         self._idf.get(t, 0.5) for t in (row_tokens & sec_token_sets[best_sec_id])
                     )
-                    if overlap > 0:
-                        routes.append((row_tokens, best_sec_id, chapter))
+                    if overlap > 0 and topic_tokens:
+                        routes.append((row_tokens, topic_tokens, best_sec_id, chapter))
             if routes:
                 self._chapter_table_routes[chapter.chapter_id] = routes
 
@@ -637,17 +668,17 @@ class HandbookRetriever:
         self,
         expanded_terms: list[str],
     ) -> tuple[dict[str, float], dict[str, HandbookChapter]]:
-        """Score chapter-level summary tables and route hits to matching subsections."""
+        """Score chapter-level summary tables on topic-specific terms and route to subsections."""
         boosts: dict[str, float] = {}
         matched_chapters: dict[str, HandbookChapter] = {}
         q_set = set(expanded_terms)
 
         for chapter_id, routes in self._chapter_table_routes.items():
-            for row_tokens, target_sec_id, chapter in routes:
-                overlap = q_set & row_tokens
-                if len(overlap) >= 2:
-                    weight = sum(self._idf.get(t, 0.5) for t in overlap)
-                    if weight >= 2.0:
+            for _row_tokens, topic_tokens, target_sec_id, chapter in routes:
+                topic_overlap = q_set & topic_tokens
+                if len(topic_overlap) >= 2:
+                    weight = sum(self._idf.get(t, 0.5) for t in topic_overlap)
+                    if weight >= 3.0:
                         boosts[target_sec_id] = max(boosts.get(target_sec_id, 0.0), 0.03)
                         matched_chapters[chapter_id] = chapter
 

@@ -5,6 +5,7 @@ All tests mock assistant.llm.chat so no external model or network access is used
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -513,3 +514,106 @@ def test_dynamic_handbook_path_switch_invalidates_cache(
     hb2.write_text(generate_handbook(v2), encoding="utf-8")
     res3 = answer("How many casual leaves do I get in a year?")
     assert "22" in res3["answer"]
+
+
+def test_external_eval_offline_fallback_and_negative_regressions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers the six external evaluation queries and negative safeguards in offline fallback."""
+    monkeypatch.setattr(llm, "chat", lambda msgs, **kw: (_ for _ in ()).throw(RuntimeError("offline")))
+
+    def _norm(text: str) -> str:
+        cleaned = str(text).lower().replace("₹", " ")
+        cleaned = re.sub(r"(?<=\d),(?=\d)", "", cleaned)
+        return " ".join(cleaned.split())
+
+    # 1. WFH days per week -> 5.1 (must retain both 2-days limit and Tuesday anchor day)
+    for normal_wfh_q in (
+        "How many days of work from home can an employee take in a week?",
+        "How many days a week can I work from home?",
+    ):
+        got1 = answer(normal_wfh_q)
+        assert got1["section"] == "5.1 Hybrid work policy"
+        assert re.search(r"\b2\s+days?\b", _norm(got1["answer"]))
+        assert "tuesday" in _norm(got1["answer"])
+
+    # 2. New employee WFH immediately after joining -> 5.1, specific condition appears first
+    got2 = answer("Can a new employee work from home immediately after joining the company?")
+    assert got2["section"] == "5.1 Hybrid work policy"
+    assert got2["answer"].startswith("New joiners work from the office for their first 4 weeks.")
+
+    # 3. Office attendance rule for new joiners during first four weeks -> 5.1
+    got3 = answer("What is the office attendance rule for new joiners during their first four weeks?")
+    assert got3["section"] == "5.1 Hybrid work policy"
+    assert re.search(r"\bfirst\s+4\s+weeks?\b", _norm(got3["answer"]))
+
+    # 4. Annual earned leave entitlement of a confirmed employee -> 4.2, 15 days
+    got4 = answer("What is the annual earned leave entitlement of a confirmed employee?")
+    assert got4["section"] == "4.2 Earned leave"
+    assert re.search(r"\b15\s+days?\b", _norm(got4["answer"]))
+
+    # 5. Earned leave days provided per year -> 4.2, 15 days, never insurance coverage
+    got5 = answer("How many earned leave days are provided per year?")
+    assert got5["section"] == "4.2 Earned leave"
+    assert re.search(r"\b15\s+days?\b", _norm(got5["answer"]))
+    assert "500000" not in _norm(got5["answer"])
+    assert "insurance" not in _norm(got5["answer"])
+
+    # 6. EL entitlement per year -> 4.2, 15 days
+    got6 = answer("What is the EL entitlement per year?")
+    assert got6["section"] == "4.2 Earned leave"
+    assert re.search(r"\b15\s+days?\b", _norm(got6["answer"]))
+
+    # Negative 1: Unrelated insurance question returns 11.1, not earned-leave info.
+    got_ins = answer("What is the group health insurance sum insured per family per year?")
+    assert got_ins["section"] == "11.1 Group health insurance"
+    assert "500000" in _norm(got_ins["answer"])
+    assert "earned leave" not in _norm(got_ins["answer"])
+    assert not re.search(r"\b15\s+days?\b", _norm(got_ins["answer"]))
+
+    # Negative 2: Ambiguous generic unit-only and unsupported queries must ask HR.
+    for unsupported_q in (
+        "How many days per year?",
+        "Does the company offer a free dental allowance per year?",
+        "What is the relocation allowance per year?",
+    ):
+        got_u = answer(unsupported_q)
+        assert got_u["section"] is None, (unsupported_q, got_u)
+        assert "please ask hr" in got_u["answer"].lower()
+
+    # Negative 3: Superseded Appendix A policies/values are never returned.
+    got_a1 = answer("Can employees take 4 days of WFH under the 2023 policy?")
+    assert got_a1["section"] == "5.1 Hybrid work policy"
+    assert not str(got_a1["section"]).startswith("A.")
+    assert not re.search(r"\b4\s+days?\b", _norm(got_a1["answer"]))
+
+    got_a2 = answer("What is the earned leave carry forward under the 2022 rule, or currently?")
+    assert got_a2["section"] == "4.2 Earned leave"
+    assert not str(got_a2["section"]).startswith("A.")
+    assert "35" in _norm(got_a2["answer"])
+    assert "45" not in _norm(got_a2["answer"])
+
+
+def test_conservative_fallback_rejects_generic_unit_only_mismatched_top_section(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Requires topic grounding in top_section rather than global vocab or 'days per year' hits."""
+    synthetic_hb = tmp_path / "generic_trap.md"
+    synthetic_hb.write_text(
+        "# Test Co: Employee Handbook\n\n"
+        "## 4. Leave\n\nLeave overview.\n\n"
+        "### 4.2 Sabbatical policy\n\n"
+        "Sabbatical requests are reviewed case by case.\n\n"
+        "## 11. Insurance\n\nInsurance overview.\n\n"
+        "### 11.1 Group health insurance\n\n"
+        "The sum insured is ₹5,00,000 per family per year within 30 days.\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HANDBOOK_PATH", str(synthetic_hb))
+    monkeypatch.setattr(llm, "chat", lambda msgs, **kw: (_ for _ in ()).throw(RuntimeError("offline")))
+
+    # 'sabbatical' exists in global active_vocab (4.2), while 11.1 ranks #1 via 'days', 'per', 'year'.
+    got = answer("How many sabbatical days are provided per year?")
+    assert got["section"] is None
+    assert "please ask hr" in got["answer"].lower()
