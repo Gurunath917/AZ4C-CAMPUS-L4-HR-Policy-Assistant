@@ -1,0 +1,22 @@
+data/handbook.md
+data/sample_qa.json
+__pycache__/
+.pytest_cache/
+.env
+
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables and secrets
+.env.*
+
+# Python cache and generated files
+*.py[cod]
+*.egg-info/
+
+# Coverage and temporary files
+.coverage
+*.tmp
+*.bak
