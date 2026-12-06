@@ -617,3 +617,507 @@ def test_conservative_fallback_rejects_generic_unit_only_mismatched_top_section(
     got = answer("How many sabbatical days are provided per year?")
     assert got["section"] is None
     assert "please ask hr" in got["answer"].lower()
+
+
+def test_llm_client_headers_missing_key_sanitization_and_compat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies User-Agent header, remote missing-key error, secret redaction, and 400/429 handling."""
+    import io
+    import urllib.error
+    import urllib.request
+
+    # 1. Remote endpoint without LLM_API_KEY fails fast with clear message.
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("LLM_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="LLM_API_KEY is not set"):
+        llm.chat([{"role": "user", "content": "Hello"}])
+
+    # 2. Invalid base URL raises clean configuration error.
+    monkeypatch.setenv("LLM_BASE_URL", "invalid-url-without-scheme")
+    with pytest.raises(RuntimeError, match="invalid LLM_BASE_URL"):
+        llm.chat([{"role": "user", "content": "Hello"}])
+
+    # 3. Local Ollama default does not require LLM_API_KEY, sends User-Agent, and retries HTTP 400/429.
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    seen_requests: list[tuple[dict[str, str], dict]] = []
+
+    class _DummyResponse:
+        def __init__(self, payload: dict) -> None:
+            self._data = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    def fake_urlopen(req: urllib.request.Request, timeout: float = 0.0):
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        body = json.loads(req.data.decode("utf-8"))
+        seen_requests.append((hdrs, body))
+        if len(seen_requests) == 1:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(b'{"error":{"message":"Unsupported parameter: temperature and max_tokens"}}'),
+            )
+        return _DummyResponse({"choices": [{"message": {"content": "OK"}}]})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    out = llm.chat([{"role": "user", "content": "Hello"}])
+    assert out == "OK"
+    assert len(seen_requests) == 2
+    assert "user-agent" in seen_requests[0][0]
+    assert "Python-urllib" not in seen_requests[0][0]["user-agent"]
+    assert "temperature" in seen_requests[0][1]
+    assert "temperature" not in seen_requests[1][1]
+
+    # 4. Secret credentials are redacted from HTTP error details.
+    fake_secret = "gsk_dummyTestSecretValue0001"
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("LLM_API_KEY", fake_secret)
+
+    def fake_urlopen_403(req: urllib.request.Request, timeout: float = 0.0):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            403,
+            "Forbidden",
+            {},
+            io.BytesIO(f"Blocked Bearer {fake_secret}".encode("utf-8")),
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen_403)
+    with pytest.raises(RuntimeError) as exc_info:
+        llm.chat([{"role": "user", "content": "Hello"}])
+    assert fake_secret not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+
+def test_superseded_rebuttal_allowed_only_when_negated_with_active_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Allows refuting a user-asked Appendix A figure alongside active rules while rejecting unnegated leaks."""
+    parsed = parse_handbook(load_handbook())
+    sec74 = parsed.by_id["7.4"]
+    sec81 = parsed.by_id["8.1"]
+    captured_max_tokens: list[int | None] = []
+
+    # Valid rebuttal of user-asked ₹500 alongside current ₹1,000 policy.
+    def chat_rebuttal_74(messages, **kwargs):
+        captured_max_tokens.append(kwargs.get("max_tokens"))
+        return _make_llm_payload(
+            supported=True,
+            answer_text=(
+                "No, the old ₹500 bill reimbursement under Appendix A.3 has been replaced. "
+                "Employees now receive ₹1,000 per month with salary."
+            ),
+            section_id="7.4",
+            quotes=[sec74.policy_paragraphs[0], sec74.policy_paragraphs[1]],
+        )
+
+    monkeypatch.setattr(llm, "chat", chat_rebuttal_74)
+    got_74 = answer("Can I still claim ₹500 per month mobile bill reimbursement under Appendix A.3?")
+    assert got_74["section"] == "7.4 Mobile phone allowance"
+    assert "1,000" in got_74["answer"]
+    assert captured_max_tokens and (captured_max_tokens[0] or 0) >= 1600
+
+    # Valid rebuttal of user-asked 30 days alongside active 60-day G1-G3 rule.
+    monkeypatch.setattr(
+        llm,
+        "chat",
+        lambda msgs, **kw: _make_llm_payload(
+            supported=True,
+            answer_text="No. Confirmed employees in grades G1 to G3 have a 60-day notice period, not 30 days.",
+            section_id="8.1",
+            quotes=[sec81.tables[0].to_row_strings()[1]],
+        ),
+    )
+    got_81 = answer("Under the 2020 notice period policy, do all confirmed employees serve 30 days?")
+    assert got_81["section"] == "8.1 Notice period"
+    assert "60" in got_81["answer"]
+
+    # Unnegated affirmation of old ₹500 must still be rejected even when ₹500 was in the question.
+    monkeypatch.setattr(
+        llm,
+        "chat",
+        lambda msgs, **kw: _make_llm_payload(
+            supported=True,
+            answer_text="Yes, you can claim ₹500 per month.",
+            section_id="7.4",
+            quotes=[sec74.policy_paragraphs[0]],
+        ),
+    )
+    got_bad = answer("Can I still claim ₹500 per month mobile bill reimbursement under Appendix A.3?")
+    assert got_bad["section"] is None
+    assert "please ask hr" in got_bad["answer"].lower()
+
+
+def test_non_quantitative_count_phrases_vs_fabricated_word_numbers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Allows referential phrases like 'no one' / 'the two leave types' while rejecting fabricated limits."""
+    parsed = parse_handbook(load_handbook())
+    sec33 = parsed.by_id["3.3"]
+
+    # Valid qualitative explanation using referential 'the two leave types' on numberless section 3.3.
+    monkeypatch.setattr(
+        llm,
+        "chat",
+        lambda msgs, **kw: _make_llm_payload(
+            supported=True,
+            answer_text=(
+                "Casual leave cannot be combined with earned leave unless a public holiday or "
+                "weekly off falls between the two leave types."
+            ),
+            section_id="3.3",
+            quotes=[sec33.policy_paragraphs[0]],
+        ),
+    )
+    got_ok = answer("Can CL be combined with EL?")
+    assert got_ok["section"] == "3.3 Combining different kinds of leave"
+
+    # Fabricated policy limit ('two days') on numberless 3.3 must still be rejected.
+    monkeypatch.setattr(
+        llm,
+        "chat",
+        lambda msgs, **kw: _make_llm_payload(
+            supported=True,
+            answer_text="Casual leave and earned leave can be combined for up to two days.",
+            section_id="3.3",
+            quotes=[sec33.policy_paragraphs[0]],
+        ),
+    )
+    got_bad = answer("Can CL be combined with EL?")
+    assert got_bad["section"] is None
+    assert "please ask hr" in got_bad["answer"].lower()
+
+
+def test_freelancing_approval_and_conflict_rules_without_portal_pollution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensures Section 12.2 answers do not pull unrelated HR-portal weekend rules from 2.4/19.3."""
+    from assistant.qa import _get_index, _select_evidence
+
+    _, retriever, _ = _get_index()
+    freelance_q = (
+        "What approval is needed for paid weekend freelancing, and are non-competing "
+        "charity work or weekend teaching permitted?"
+    )
+    res = retriever.retrieve(freelance_q, top_k=5, include_cross_refs=True)
+    supplied, payload, _ = _select_evidence(res)
+    assert list(supplied) == ["12.2"]
+    assert "HR portal" not in json.dumps(payload)
+
+    # Multi-section retrieval still retains legitimate high-signal secondary sections.
+    res_ins = retriever.retrieve(
+        "How much term life insurance does the company buy in terms of CTC and when does it end, "
+        "and what is the personal accident insurance sum?",
+        top_k=5,
+        include_cross_refs=True,
+    )
+    supplied_ins, _, _ = _select_evidence(res_ins)
+    assert {"11.3", "11.4"}.issubset(set(supplied_ins))
+
+    # Offline fallback for both freelancing approval and conflict-disclosure queries stays strictly in 12.2.
+    monkeypatch.setattr(llm, "chat", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+    got_freelance = answer(freelance_q)
+    assert got_freelance["section"] == "12.2 Conflicts of interest and outside work"
+    assert "written approval from hr" in got_freelance["answer"].lower()
+    assert "allowed" in got_freelance["answer"].lower()
+    assert "hr portal" not in got_freelance["answer"].lower()
+
+    got_conflict = answer("To whom must an employee disclose a personal conflict of interest?")
+    assert got_conflict["section"] == "12.2 Conflicts of interest and outside work"
+    assert "manager" in got_conflict["answer"].lower()
+
+
+def test_notice_period_early_release_and_laptop_replacement_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies conservative fallback completeness for Sections 8.1, 8.2, and 9.2."""
+    monkeypatch.setattr(llm, "chat", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+
+    got_notice = answer(
+        "How does the notice period compare between an employee on probation and a confirmed employee in grade G3, "
+        "and from which day is it counted?"
+    )
+    assert got_notice["section"] == "8.1 Notice period"
+    assert "15" in got_notice["answer"]
+    assert "60" in got_notice["answer"]
+    assert "90" not in got_notice["answer"]
+    assert "day after" in got_notice["answer"].lower()
+
+    got_release = answer(
+        "Is an employee automatically entitled to early release before the notice period ends, "
+        "and on what pay component is a notice buyout calculated?"
+    )
+    assert got_release["section"] == "8.2 Early release and buyout"
+    assert "not a right" in got_release["answer"].lower()
+    assert "basic salary" in got_release["answer"].lower()
+
+    got_laptop = answer(
+        "How often are company laptops replaced on the standard schedule, "
+        "and within how many working days does the IT desk usually complete a replacement swap?"
+    )
+    assert got_laptop["section"] == "9.2 Laptop replacement"
+    assert "5" in got_laptop["answer"]
+    assert "five working days" in got_laptop["answer"].lower()
+
+
+def test_unsupported_contract_appendix_a_protection_and_transient_llm_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers exact 'Please ask HR' contract, Appendix A refusal, and 429/503/transport retries."""
+    import http.client
+    import io
+    import time
+    import urllib.error
+    import urllib.request
+
+    # 1. Exact fallback API contract check on unsupported question.
+    orig_chat = llm.chat
+    monkeypatch.setattr(llm, "chat", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+    got_unsup = answer("Does the company provide a monthly childcare subsidy for employees with toddlers?")
+    assert set(got_unsup) == {"answer", "section"}
+    assert got_unsup["section"] is None
+    assert "Please ask HR" in got_unsup["answer"]
+
+    # 2. Appendix A citation rejection forces exact 'Please ask HR' contract.
+    parsed = parse_handbook(load_handbook())
+    sec81 = parsed.by_id["8.1"]
+    monkeypatch.setattr(
+        llm,
+        "chat",
+        lambda *args, **kwargs: _make_llm_payload(
+            supported=True,
+            answer_text="Confirmed employees serve 30 days.",
+            section_id="A.4",
+            quotes=[sec81.tables[0].to_row_strings()[1]],
+        ),
+    )
+    got_app_a = answer("What is the notice period for confirmed employees in grade G2?")
+    assert got_app_a == {"answer": "The handbook does not cover this. Please ask HR.", "section": None}
+
+    # 3. Remote endpoint retries HTTP 429 (with x-ratelimit-reset-tokens), HTTP 503, and RemoteDisconnected.
+    monkeypatch.setattr(llm, "chat", orig_chat)
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda sec: sleeps.append(sec))
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("LLM_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setenv("LLM_API_KEY", "gsk_dummyTestSecretValue0002")
+
+    calls = {"n": 0}
+
+    class _DummyOk:
+        def read(self) -> bytes:
+            return json.dumps({"choices": [{"message": {"content": "RECOVERED"}}]}).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    def flaky_remote(req: urllib.request.Request, timeout: float = 0.0):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                429,
+                "Too Many Requests",
+                {"x-ratelimit-reset-tokens": "1.25s"},
+                io.BytesIO(b'{"error":{"message":"rate limit"}}'),
+            )
+        if calls["n"] == 2:
+            raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", {}, io.BytesIO(b"busy"))
+        if calls["n"] == 3:
+            raise http.client.RemoteDisconnected("Remote end closed connection without response")
+        return _DummyOk()
+
+    monkeypatch.setattr(urllib.request, "urlopen", flaky_remote)
+    assert llm.chat([{"role": "user", "content": "ping"}]) == "RECOVERED"
+    assert calls["n"] == 4
+    assert sleeps and sleeps[0] == pytest.approx(1.25)
+
+    # 4. Exhausted remote failures safely fall back to conservative answer without crashing or leaking secrets.
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=0.0: (_ for _ in ()).throw(
+            urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", {}, io.BytesIO(b"bad gateway"))
+        ),
+    )
+    got_fb = answer("How often are company laptops replaced?")
+    assert got_fb["section"] == "9.2 Laptop replacement"
+    assert "5" in got_fb["answer"]
+    assert "gsk_dummyTestSecretValue0002" not in got_fb["answer"]
+
+    # 5. Local endpoint (Ollama) does not stall sleeping on ConnectionRefusedError.
+    local_sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda sec: local_sleeps.append(sec))
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=0.0: (_ for _ in ()).throw(urllib.error.URLError(ConnectionRefusedError("refused"))),
+    )
+    with pytest.raises(RuntimeError):
+        llm.chat([{"role": "user", "content": "ping"}])
+    assert local_sleeps == []
+
+
+def test_weekend_public_holiday_exception_and_eval_error_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies Section 10.1 weekend-holiday + support-rota exception and redacted error telemetry."""
+    import io
+    import time
+    import urllib.error
+    import urllib.request
+    from experiments.run_fresh_hidden_eval import _observe_llm_usage
+
+    parsed = parse_handbook(load_handbook())
+    sec101 = parsed.by_id["10.1"]
+    q101 = (
+        "How many fixed public holidays are scheduled in 2026, and is a substitute day off "
+        "given when one falls on a weekend?"
+    )
+
+    # 1. Mocked LLM mode accepts complete normal rule + support-rota exception in 10.1.
+    orig_chat = llm.chat
+    monkeypatch.setattr(
+        llm,
+        "chat",
+        lambda *args, **kwargs: _make_llm_payload(
+            supported=True,
+            answer_text=(
+                "There are 11 fixed public holidays in 2026. If a holiday falls on a Saturday or Sunday, "
+                "no substitute day off is given, except employees on the weekend support rota earn a "
+                "compensatory off as described in 2.4."
+            ),
+            section_id="10.1",
+            quotes=[sec101.policy_paragraphs[0], sec101.policy_paragraphs[1]],
+        ),
+    )
+    got_live = answer(q101)
+    assert got_live["section"] == "10.1 Public holidays in 2026"
+    assert "11" in got_live["answer"]
+    assert "support rota" in got_live["answer"].lower()
+    assert "compensatory off" in got_live["answer"].lower()
+
+    # 2. Offline conservative fallback preserves both the normal weekend rule and support-rota exception.
+    monkeypatch.setattr(llm, "chat", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+    got_fb = answer(q101)
+    assert got_fb["section"] == "10.1 Public holidays in 2026"
+    assert "11" in got_fb["answer"]
+    assert "no extra day off" in got_fb["answer"].lower()
+    assert "support rota" in got_fb["answer"].lower()
+    assert "compensatory off" in got_fb["answer"].lower()
+
+    # 3. Retry-After + TimeoutError recovery and redacted error capture inside _observe_llm_usage.
+    monkeypatch.setattr(llm, "chat", orig_chat)
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda sec: sleeps.append(sec))
+    fake_key = "gsk_dummyTestSecretValue0003"
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("LLM_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setenv("LLM_API_KEY", fake_key)
+
+    attempts = {"n": 0}
+
+    class _OkResp:
+        def read(self) -> bytes:
+            return json.dumps({"choices": [{"message": {"content": "OK"}}]}).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    def retry_after_then_timeout(req: urllib.request.Request, timeout: float = 0.0):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise urllib.error.HTTPError(
+                req.full_url, 429, "Too Many Requests", {"Retry-After": "45"}, io.BytesIO(b"busy")
+            )
+        if attempts["n"] == 2:
+            raise TimeoutError("timed out")
+        return _OkResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", retry_after_then_timeout)
+    assert llm.chat([{"role": "user", "content": "ping"}]) == "OK"
+    assert sleeps[0] == pytest.approx(30.0)
+    assert sleeps[1] == pytest.approx(2.5)
+
+    # Forced permanent error inside observer captures sanitized message without secret leak.
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=0.0: (_ for _ in ()).throw(
+            urllib.error.HTTPError(
+                req.full_url,
+                401,
+                "Unauthorized",
+                {},
+                io.BytesIO(f"Invalid Bearer {fake_key}".encode("utf-8")),
+            )
+        ),
+    )
+    with _observe_llm_usage() as obs:
+        obs["_active_qid"] = "probe_q"
+        with pytest.raises(RuntimeError):
+            llm.chat([{"role": "user", "content": "ping"}])
+    assert obs["runtime_errors"] == 1
+    assert obs["runtime_error_details"]
+    msg = obs["runtime_error_details"][0]["message"]
+    assert fake_key not in msg
+    assert "[REDACTED]" in msg
+
+
+def test_hr_letters_sla_and_client_site_holiday_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies Sections 23.3 (3-working-day SLA) and 21.3 (client-site holidays) in offline fallback."""
+    monkeypatch.setattr(llm, "chat", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+
+    # Section 23.3: natural-language SLA question must include '3 working days'.
+    got_sla = answer("How many working days does it take HR to issue a salary certificate or employment letter?")
+    assert got_sla["section"] == "23.3 Letters from HR"
+    assert re.search(r"\b3\s+working\s+days?\b", got_sla["answer"].lower())
+
+    got_letters_full = answer(
+        "Within how many working days does HR issue requested employment or salary certificate letters, "
+        "and can HR send them to a landlord or bank without your written request?"
+    )
+    assert got_letters_full["section"] == "23.3 Letters from HR"
+    assert re.search(r"\b3\s+working\s+days?\b", got_letters_full["answer"].lower())
+    assert "without your written request" in got_letters_full["answer"].lower()
+
+    # Section 21.3: client-site holiday list (10.1) and WFH rule when client office is closed.
+    got_client_hols = answer(
+        "Which holiday list governs employees deputed to a client site, "
+        "and what should you do if the client office closes on a company working day?"
+    )
+    assert got_client_hols["section"] == "21.3 Holidays at a client site"
+    assert "10.1" in got_client_hols["answer"]
+    assert "work from home" in got_client_hols["answer"].lower()
+
+    got_client_posted = answer(
+        "If I am posted at a client office and it closes on a normal working day, what should I do?"
+    )
+    assert got_client_posted["section"] == "21.3 Holidays at a client site"
+    assert "work from home" in got_client_posted["answer"].lower()
+
+    # Unsupported safety remains enforced when combining 'deputed' with an uncovered location scope.
+    got_unsup = answer("When deputed abroad to London, what hotel rate applies?")
+    assert got_unsup == {"answer": "The handbook does not cover this. Please ask HR.", "section": None}
