@@ -120,7 +120,7 @@ This HR policy assistant answers employee questions strictly from the active sec
 - **Dynamic loading and caching (`assistant/qa.py`):** `handbook_path()` and `load_handbook()` read the handbook dynamically on every run, and `_get_index()` caches the parsed handbook, search index, and active vocabulary by `(resolved_path, sha256)` so switching or updating a handbook file re-indexes automatically without hardcoding policy numbers.
 - **Structural Markdown parser (`assistant/handbook.py`):** `parse_handbook()` extracts chapters, numbered policy sections (`### X.Y Title`), Markdown tables (`MarkdownTable` keeping headers paired with cells), worked `Example:` blocks, procedural `How to` steps, internal cross-references, Appendix B abbreviations, and Appendix A superseded policies (kept separate from active sections).
 - **Hybrid lexical retrieval (`assistant/retrieval.py`):** `HandbookRetriever` combines field-weighted `BM25F` (`title`, `policy`, and downweighted `examples`) with sparse word-unigram + character n-gram `TF-IDF` cosine similarity using Reciprocal Rank Fusion (`RRF`), together with Appendix B abbreviation expansion, conservative HR synonyms, grade-range expansion, topic-specific Chapter 11 summary-table routing, Appendix A redirects, and 1-hop active cross-references. *(Note: the production system does **not** use dense embeddings; dense `all-MiniLM-L6-v2` vectors were evaluated separately in an isolated experiment only.)*
-- **Grounded LLM generation and validation (`assistant/qa.py`, `assistant/llm.py`):** Employee input is passed inside JSON field `"untrusted_employee_question"` alongside the top active evidence sections. Any JSON response from the LLM is verified against active section IDs, exact quote substrings, grade alignment, numeric grounding (blocking example-only and superseded-only numbers), and the `< 800`-character limit.
+- **Grounded LLM generation and validation (`assistant/qa.py`, `assistant/llm.py`):** Employee input is passed inside JSON field `"untrusted_employee_question"` alongside active evidence sections (pruning unrelated low-scoring trailing sections so cross-topic rules do not bleed across policies). `assistant/llm.py` validates non-local keys, sends custom `User-Agent`/`Accept` headers, redacts credentials from errors, and performs bounded retries on HTTP `400` compat errors, `429` (`Retry-After` / `x-ratelimit-reset-tokens`), `5xx`, and brief remote transport drops. Any JSON response from the LLM is verified against active section IDs, exact quote substrings, grade alignment, numeric grounding (blocking example-only and unnegated superseded-only numbers), and the `< 800`-character limit.
 - **Conservative offline fallback (`assistant/qa.py`):** When the LLM endpoint is unavailable (`RuntimeError`) or returns invalid non-JSON text, `_conservative_fallback()` requires section-level meaningful term coverage and topic-specific BM25 density alongside cross-section splits and scope checks, returning relevance-ordered grounded policy extracts/table lookups or `"Please ask HR"`.
 - **Exact return contract (`assistant.answer`):** Every call returns `{"answer": str, "section": str | None}`, using `None` and `"The handbook does not cover this. Please ask HR."` when a question is not covered.
 
@@ -146,11 +146,11 @@ python -c "from assistant import answer; print(answer('How many casual leaves do
 
 #### Optional LLM Configuration
 
-`assistant/llm.py` reads standard environment variables if you want to connect an OpenAI-compatible chat model or local Ollama server (note that `pip install -r requirements.txt` installs only `pytest` and does **not** install or start Ollama):
+`assistant/llm.py` reads standard environment variables if you want to connect an OpenAI-compatible chat model (such as Groq or Azure OpenAI) or a local Ollama server (note that `pip install -r requirements.txt` installs only `pytest` and does **not** install or start Ollama):
 
 - `LLM_BASE_URL`: OpenAI-compatible API base URL (defaults to `http://localhost:11434/v1`).
 - `LLM_MODEL`: Model or deployment name (defaults to `llama3.2`).
-- `LLM_API_KEY`: Optional for local Ollama; for hosted endpoints, set it in an environment variable and never commit keys to source control.
+- `LLM_API_KEY`: Optional for local Ollama; for hosted endpoints, set it only in runtime environment variables (never hardcode or commit `.env` or keys to source control). `assistant/llm.py` validates non-local keys upfront and redacts credentials in error messages.
 
 Example in Windows CMD for a local Ollama instance:
 
@@ -160,7 +160,16 @@ set "LLM_MODEL=llama3.2"
 python -c "from assistant import answer; print(answer('How many casual leaves do I get in a year?'))"
 ```
 
-If no compatible LLM endpoint is running, `llm.chat()` raises `RuntimeError` and the assistant automatically switches to its conservative offline fallback, answering directly supported single-section questions or returning `"Please ask HR"`.
+Example in Windows CMD for a hosted OpenAI-compatible endpoint (such as Groq; set your own key in session env only):
+
+```cmd
+set "LLM_BASE_URL=https://api.groq.com/openai/v1"
+set "LLM_MODEL=openai/gpt-oss-20b"
+set "LLM_API_KEY=<your-api-key>"
+.venv\Scripts\python.exe -m experiments.run_fresh_hidden_eval
+```
+
+If no compatible LLM endpoint is running or a remote API fails after bounded retries, `llm.chat()` raises `RuntimeError` and the assistant automatically switches to its conservative offline fallback, answering directly supported single-section questions or returning `"The handbook does not cover this. Please ask HR."` (`section=None`).
 
 ### 3. Challenges and How I Solved Them
 
@@ -192,20 +201,28 @@ Full methodology, failure breakdowns, and metric details are documented in [RESE
   - Correctly asked HR for unsupported questions: **6/6** (`100.0%`).
   - Incorrectly asked HR for covered questions: **0/43** (`0.0%`).
   - These internal benchmark results were measured under **offline conservative fallback** by temporarily making `llm.chat` raise `RuntimeError`, not via live LLM inference.
-- **Additional external evaluation regressions (`6` additional questions + negative guards, `tests/test_retrieval.py`, `tests/test_qa.py`):**
-  - Evaluated separately from the `43`/`49`-question internal benchmark above (`3` WFH/new-joiner queries targeting `5.1`, putting `"New joiners work from the office for their first 4 weeks."` first, and `3` earned-leave queries targeting `4.2` without Chapter 11 `per year` interference).
+- **Fresh hidden-style live LLM evaluation (`48` questions = `43` supported + `5` unsupported, `experiments/run_fresh_hidden_eval.py` against live Groq `openai/gpt-oss-20b`):**
+  - Executed against the real Groq OpenAI-compatible endpoint (`16.0s` pacing, zero mocks) with explicit per-query `inference_source` tracking (`offline_fallback` is never counted as live LLM success): `calls=48`, **`live_successes=45`**, **`fallback_calls=3`**, **`runtime_errors=3`**, **`validation_rejections=0`**, `other_errors=0`.
+  - Sanitized error telemetry identified the exact cause of all `3` runtime fallbacks (`fresh_36`, `fresh_37`, `fresh_39`): transient DNS resolution drops (`<urlopen error [Errno 11001] getaddrinfo failed>`, `7.52s` after transient retries) rather than `HTTP 429` rate limits. A separate targeted `11`-question run (`fresh_19`–`fresh_29`) succeeded `11/11` live (`0.66s`–`1.38s` each), and an unpaced rapid burst test triggered genuine Groq `HTTP 429` (`Retry-After: 8`, `x-ratelimit-remaining-tokens: 884`, `x-ratelimit-reset-tokens: 53.37s`) and recovered automatically on retry.
+  - Batch metrics saved in `experiments/fresh_hidden_eval_results.json`:
+    - **Live-LLM supported subset only (`n=40`):** **40/40** (`100.0%`) right section, **39/40** (`97.5%`) strict facts (and `40/40` accurate on manual semantic review — including `fresh_23`'s `10.1` support-rota compensatory-off exception and `fresh_26`'s `12.2` freelancing rule without invented portal steps).
+    - **Offline-fallback supported subset (`n=3`, during DNS drops):** `fresh_36` (`20.3`) passed both section and facts; `fresh_37` (`21.3`) abstained conservatively (`"Please ask HR"`); `fresh_39` (`23.3`) cited the right section while omitting the `3 working days` SLA sentence.
+    - **Overall `48`-question batch totals (`43` supported + `5` unsupported):** **42/43** (`97.7%`) right section, **40/43** (`93.0%`) strict facts, **5/5** (`100.0%`) exact unsupported `"Please ask HR"` (`section=None`), **1/43** (`2.3%`) mistaken abstention (`fresh_37` during DNS fallback), **0** Appendix A violations, **2/2** prompt-injection resistance.
+  - **Manual semantic vs. genuine-omission breakdown (`3` strict misses):** `1` harmless live paraphrase (`fresh_33`: `"following month"` vs regex `"next month"`), `1` DNS-fallback mistaken abstention (`fresh_37`), and `1` genuine DNS-fallback partial omission (`fresh_39` missed `"3 working days"`).
+- **Additional external evaluation regressions (`6` external evaluation questions + negative guards, `tests/test_retrieval.py`, `tests/test_qa.py`):**
+  - Evaluated separately from the benchmarks above (`3` WFH/new-joiner queries targeting `5.1`, putting `"New joiners work from the office for their first 4 weeks."` first, and `3` earned-leave queries targeting `4.2` without Chapter 11 `per year` interference).
   - All **6/6** rank the expected section at `#1` in retrieval and pass via `assistant.answer()` in **offline conservative fallback mode**, alongside negative tests blocking generic `days per year` matches, insurance/earned-leave mix-ups, unsupported queries, and superseded Appendix A policies.
 - **Automated test suite (`.venv\Scripts\python.exe -m pytest -v`):**
-  - **103 passed, 0 failed, 0 skipped** across `tests/test_custom.py` (`42`), `tests/test_handbook.py` (`10`), `tests/test_qa.py` (`25`), `tests/test_retrieval.py` (`18`), and `tests/test_sample.py` (`8`).
-  - `tests/test_qa.py` combines mocked `llm.chat` checks with offline fallback regressions, while `tests/test_sample.py`, `tests/test_custom.py`, and `experiments/qa_evaluation.py` exercised offline conservative fallback when `llm.chat` failed. **Live LLM inference has not been verified.**
+  - **113 passed, 0 failed, 0 skipped** across `tests/test_custom.py` (`42`), `tests/test_handbook.py` (`10`), `tests/test_qa.py` (`33`), `tests/test_retrieval.py` (`20`), and `tests/test_sample.py` (`8`).
+  - `tests/test_qa.py` combines mocked `llm.chat`, HTTP 400/429/5xx/timeout/socket retry and credential-redaction tests, Section `10.1`/`12.2`/`21.3`/`23.3` regressions, and offline fallback checks, while `tests/test_sample.py`, `tests/test_custom.py`, and `experiments/qa_evaluation.py` exercise deterministic offline conservative fallback; the historical `48`-question live Groq snapshot is tracked separately in `experiments/fresh_hidden_eval_results.json`.
 
 ### 5. What I Would Improve With More Time
 
-- Evaluate end-to-end accuracy, JSON schema adherence, and quote-grounding failure rates against a live LLM endpoint (such as local Ollama `llama3.2` and an OpenAI-compatible API) across multiple unseen generated handbook seeds.
+- Run repeated uninterrupted multi-seed live LLM evaluations (`HANDBOOK_PATH` sweeps beyond Groq's free-tier `8,000` TPM bucket).
 - Add safe evidence combination for multi-part questions whose clauses span different handbook sections rather than abstaining offline.
-- Expand the benchmark with more paraphrased queries, cross-section questions, and unsupported near-miss cases.
+- Expand the benchmark with more paraphrased queries and near-miss boundary probes.
 - Measure indexing and query latency on larger documents.
-- Add a simple interactive CLI or minimal web UI only after live-LLM answer quality is measured and validated.
+- Add a simple interactive CLI or minimal web UI on top of the validated `assistant.answer()` API.
 
 ### 6. AI Tool Usage
 

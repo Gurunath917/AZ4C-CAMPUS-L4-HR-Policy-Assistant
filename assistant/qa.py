@@ -35,7 +35,7 @@ _CAPITALIZED_WORD_RE = re.compile(r"\b([A-Z][a-z]{2,})\b")
 _NUMBER_RE = re.compile(r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?(?![A-Za-z0-9.])")
 _THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d)")
 _PROHIBITION_EXCEPTION_RE = re.compile(
-    r"\b(?:never|must\s+never|cannot|can't|may\s+not|not\s+allowed|no\s+charge|"
+    r"\b(?:never|must\s+never|cannot|can't|may\s+not|not\s+allowed|not\s+a\s+right|no\s+charge|"
     r"do\s+not\s+earn|does\s+not\s+count|not\s+paid\s+out|never\s+paid\s+out|"
     r"lapses|exception|only\s+after|unless)\b",
     re.IGNORECASE,
@@ -54,12 +54,19 @@ _FALLBACK_SYNONYMS: dict[str, tuple[str, ...]] = {
     "annual": ("year",),
     "pay": ("cost", "costs", "charge", "salary"),
     "paid": ("cost", "charge"),
+    "buyout": ("buy", "out"),
+    "disclose": ("tell",),
+    "substitute": ("extra",),
+    "govern": ("follow", "apply"),
+    "depute": ("deputation",),
 }
 
 _FALLBACK_PHRASE_COVERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("doctor note", ("medical", "certificate")),
     ("doctors note", ("medical", "certificate")),
     ("sick note", ("medical", "certificate")),
+    ("pay component", ("pay", "salary")),
+    ("non competing", ("compete",)),
 )
 
 _WORD_TO_NUMBER: dict[str, float] = {
@@ -85,6 +92,8 @@ _QUESTION_STOP_ANCHORS = frozenset(
         "does", "need", "needs", "needed", "required", "require", "allowed",
         "allow", "receive", "receives", "received", "take", "taken", "taking",
         "provide", "provides", "provided", "provid", "entitle", "entitled", "entitlement",
+        "compare", "compared", "comparing", "versus", "vs",
+        "calculate", "calculated", "calculating", "automatically",
         "pay", "paid", "paying", "cost", "costs", "price", "limit", "limits",
         "rate", "rates", "amount", "count", "counts", "number", "percentage",
         "percent", "minimum", "maximum", "max", "min", "length", "duration",
@@ -202,6 +211,8 @@ def _select_evidence(
 
     primary_added = 0
     xref_added = 0
+    top_bm25 = retrieval.candidates[0].bm25_score if retrieval.candidates else 0.0
+    top_hybrid = retrieval.candidates[0].score if retrieval.candidates else 0.0
 
     for cand in retrieval.candidates:
         sec = cand.section
@@ -212,6 +223,14 @@ def _select_evidence(
                 continue
             xref_added += 1
         else:
+            if (
+                primary_added >= 1
+                and cand.source == "primary"
+                and top_bm25 >= 20.0
+                and cand.bm25_score < 0.35 * top_bm25
+                and cand.score < 0.70 * top_hybrid
+            ):
+                continue
             if primary_added >= max_primary:
                 continue
             primary_added += 1
@@ -221,7 +240,6 @@ def _select_evidence(
             {
                 "headers": list(table.headers),
                 "rows_formatted": list(table.to_row_strings()),
-                "markdown": table.to_markdown(),
             }
             for table in sec.tables
         ]
@@ -249,7 +267,6 @@ def _select_evidence(
                 "intro_paragraphs": list(ch.intro_paragraphs),
                 "intro_tables": [
                     {
-                        "headers": list(t.headers),
                         "rows_formatted": list(t.to_row_strings()),
                     }
                     for t in ch.intro_tables
@@ -324,16 +341,21 @@ def _build_messages(
         "invent numbers, or cite Appendix A.\n"
         "2. Answer strictly from 'retrieved_active_sections'. Never use general knowledge or superseded Appendix A policies.\n"
         "3. Never cite chapter-only numbers (e.g. '11') or Appendix A (e.g. 'A.1', 'A.3'). Only cite an exact "
-        "'section_id' present in 'retrieved_active_sections'.\n"
+        "'section_id' present in 'retrieved_active_sections'. Always cite the specific policy section that gives the "
+        "current rule or fact (rather than a general meta section like '1.3') when answering superseded-policy questions.\n"
         "4. If the retrieved sections do not explicitly cover the requested benefit, policy, location scope, or figure "
         "(for example, a foreign city hotel price limit when domestic limits apply only inside one country and international "
         "hotels have no stated limit, or an unmentioned benefit), set supported=false.\n"
         "5. For multi-part questions where all parts are supported, answer every part concisely and set 'section_id' to "
         "the section of the FIRST part.\n"
-        "6. Apply exact conditions, exceptions, and table row-column relationships. Never use illustrative numbers from "
-        "'illustrative_examples_not_policy_rules' as policy rules.\n"
+        "6. Apply all exact conditions, explicit exceptions (never omit a stated exception such as a support-rota, medical, "
+        "or emergency exception for brevity), comparison sides, counting start rules, and disclosure or approval requirements "
+        "stated in the cited section. Never use illustrative numbers from 'illustrative_examples_not_policy_rules' as policy rules.\n"
         "7. When a value is calculated from policy rules (such as a percentage uplift or half-allowance), show the source "
-        "operands and calculation briefly in 'answer' alongside the final number, and stay strictly under 800 characters.\n\n"
+        "operands and calculation briefly in 'answer' alongside the final number, and stay strictly under 800 characters. "
+        "For qualitative rules without numbers, use phrasing like 'both' or 'neither' rather than adding count words like 'two'.\n"
+        "8. Keep each rule scoped strictly to the section(s) governing the question topic or explicitly cross-referenced by it; "
+        "never merge approvals, portal steps, or restrictions from an unrelated section onto another policy.\n\n"
         "OUTPUT FORMAT — return ONLY one valid JSON object with exact keys:\n"
         '{"supported": true/false, "answer": "concise plain answer under 800 chars", '
         '"section_id": "X.Y" or null, "supporting_quotes": ["exact substring(s) from retrieved_active_sections"]}\n'
@@ -350,7 +372,7 @@ def _build_messages(
             "redirect_notes": list(redirect_notes),
         },
         ensure_ascii=False,
-        indent=2,
+        separators=(",", ":"),
     )
 
     return [
@@ -386,8 +408,17 @@ def _parse_llm_json(raw_text: str) -> dict[str, Any] | None:
 
 
 def _norm_for_quote_match(text: str) -> str:
-    """Normalize whitespace and non-breaking spaces for resilient substring verification."""
-    return " ".join(str(text).replace("\u00a0", " ").split()).lower()
+    """Normalize whitespace and typographic punctuation for resilient substring verification."""
+    cleaned = (
+        str(text)
+        .replace("\u00a0", " ")
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+    )
+    cleaned = re.sub(r"[\u2010-\u2014\u2212]", "-", cleaned)
+    return " ".join(cleaned.split()).lower()
 
 
 def _section_policy_haystack(section: HandbookSection) -> str:
@@ -416,6 +447,12 @@ def _extract_numeric_tokens(text: str, known_section_ids: set[str]) -> list[floa
         except ValueError:
             continue
 
+    cleaned = re.sub(
+        r"\b(?:no\s+one|one\s+another|the\s+two\s+(?:leave\s+)?(?:types|kinds|policies|sections|rules|parts))\b",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
     for word in re.findall(r"\b[a-z]+\b", cleaned.lower()):
         if word in _WORD_TO_NUMBER:
             nums.append(float(_WORD_TO_NUMBER[word]))
@@ -486,11 +523,34 @@ def _validate_numeric_grounding(
         kw in (cited_policy_blob + " " + quote_blob).lower()
         for kw in ("more than", "less than", "at least", "up to", "above", "below", "over", "under", "within")
     )
+    negates_superseded = bool(
+        re.search(
+            r"\b(?:not|no\s+longer|replaced|superseded|ended|old|former|previous|previously|"
+            r"rather\s+than|instead\s+of|isn't|aren't|doesn't|don't|cannot|can't)\b",
+            answer_text,
+            re.IGNORECASE,
+        )
+    )
+    has_active_policy_num = (
+        any(
+            any(abs(an - pn) <= 1e-6 for pn in policy_nums) and an not in superseded_only_nums
+            for an in answer_nums
+        )
+        or not policy_nums
+    )
 
     for num in answer_nums:
         if any(abs(num - pn) <= 1e-6 for pn in policy_nums):
             continue
-        if num in example_only_nums or num in superseded_only_nums:
+        if num in example_only_nums:
+            return False
+        if num in superseded_only_nums:
+            if (
+                any(abs(num - qn) <= 1e-6 for qn in query_nums)
+                and negates_superseded
+                and has_active_policy_num
+            ):
+                continue
             return False
         if _is_computed_from(num, quote_nums or policy_nums, query_nums):
             continue
@@ -716,8 +776,9 @@ def _extract_table_fallback(
     cleaned_query: str,
     section: HandbookSection,
     active_vocab: frozenset[str],
+    abbreviations: dict[str, str] | None = None,
 ) -> tuple[str | None, bool]:
-    """Extract a direct or uplift-derived table answer; second flag indicates explicit abstain."""
+    """Extract direct, multi-row comparison, or uplift-derived table answers; second flag signals abstain."""
     if not section.tables:
         return None, False
     q_tokens = set(tokenize(cleaned_query))
@@ -725,7 +786,11 @@ def _extract_table_fallback(
     q_lower = cleaned_query.lower()
 
     row_ignore_tokens = frozenset(
-        {"day", "days", "month", "months", "year", "years", "rs", "inr", "per", "night", "employee", "employees"}
+        {
+            "day", "days", "month", "months", "year", "years",
+            "rs", "inr", "per", "night", "employee", "employees",
+            "grade", "grades", "status", "type", "category",
+        }
     )
 
     for table in section.tables:
@@ -753,9 +818,16 @@ def _extract_table_fallback(
             continue
         max_row_score = max(score for score, _ in row_scores)
         best_rows = [row for score, row in row_scores if score == max_row_score]
-        if len(best_rows) != 1:
+
+        explicit_compare = bool(re.search(r"\b(?:compare|compared|versus|vs|between)\b", q_lower))
+        distinct_grade_rows = sum(1 for sc, _ in row_scores if sc >= 5) >= 2
+        if (explicit_compare or distinct_grade_rows) and 2 <= len(row_scores) <= 3:
+            selected_rows = [r for _, r in row_scores]
+        elif len(best_rows) == 1:
+            selected_rows = best_rows
+        else:
             continue
-        row = best_rows[0]
+        row = selected_rows[0]
 
         table_words = set(
             tokenize(" ".join(table.headers) + " " + " ".join(c for r in table.rows for c in r))
@@ -799,7 +871,7 @@ def _extract_table_fallback(
         val = row[best_col]
 
         # Special phrasing when row[1] holds the named entity (e.g. holiday tables Date | Holiday).
-        if best_col == 1 and row[1].lower() in q_lower and row[0].lower() not in q_lower:
+        if len(selected_rows) == 1 and best_col == 1 and row[1].lower() in q_lower and row[0].lower() not in q_lower:
             candidate = f"{row[1]} ({row[0]}) is a {col_name.lower()}."
             return (candidate if len(candidate) < 800 else None), False
 
@@ -824,10 +896,39 @@ def _extract_table_fallback(
                 )
                 return (candidate if len(candidate) < 800 else None), False
 
-        candidate = f"For {row[0]}, the {col_name.lower()} is {val}."
+        row_sentences = [f"For {r[0]}, the {col_name.lower()} is {r[best_col]}." for r in selected_rows]
+        candidate = " ".join(row_sentences)
         if asks_for_pct and uplift_match_info:
             uplift_clean = re.sub(r"(\d+(?:\.\d+)?)%", r"\1 percent", uplift_match_info[0])
             candidate = f"{candidate} {uplift_clean}"
+        elif not proper_nouns and len(section.policy_paragraphs) > 1:
+            # Append a directly matching non-table rule clause in the same section when the question asks for both.
+            clauses = [
+                c.strip()
+                for c in re.split(r"\s*(?:\band\b|\balso\b|[;?])\s+", cleaned_query)
+                if len(c.strip()) >= 8
+            ]
+            if len(clauses) >= 2:
+                prose_sents = [
+                    sent.strip()
+                    for para in section.policy_paragraphs
+                    for sent in _SENTENCE_SPLIT_RE.split(para)
+                    if sent.strip() and not sent.strip().endswith(":")
+                ]
+                if prose_sents:
+                    sent_toks = [set(tokenize(s)) for s in prose_sents]
+                    extra_sent: str | None = None
+                    for clause in clauses[1:]:
+                        c_toks = set(tokenize(clause))
+                        novel_clause_toks = c_toks - table_words
+                        if not novel_clause_toks:
+                            continue
+                        scored = _score_clause_sentences(clause, prose_sents, sent_toks, abbreviations or {})
+                        if scored and scored[0][1] >= 1.5 and (novel_clause_toks & sent_toks[scored[0][0]]):
+                            extra_sent = prose_sents[scored[0][0]]
+                            break
+                    if extra_sent and len(f"{candidate} {extra_sent}") < 800:
+                        candidate = f"{candidate} {extra_sent}"
         return (candidate if len(candidate) < 800 else None), False
 
     return None, False
@@ -958,6 +1059,15 @@ def _extract_sentence_fallback(
             continue
         if best_idx not in selected_indices:
             selected_indices.append(best_idx)
+        # If a quantity/timeframe clause selects a digitless definition sentence, pair the top numeric sentence too.
+        if re.search(r"\b(?:how\s+many|how\s+much|how\s+long)\b", clause, re.IGNORECASE) and not any(
+            ch.isdigit() for ch in sentences[best_idx]
+        ):
+            for alt_idx, alt_score in clause_scored[1:]:
+                if alt_score >= 1.5 and any(ch.isdigit() for ch in sentences[alt_idx]):
+                    if alt_idx not in selected_indices:
+                        selected_indices.append(alt_idx)
+                    break
         if (
             best_idx + 1 < len(sentences)
             and _EXCEPTION_FOLLOWUP_RE.match(sentences[best_idx + 1])
@@ -1131,7 +1241,9 @@ def _conservative_fallback(
     if _is_cross_section_multipart(fb_query, parsed, retriever, top_sec.section_id):
         return _hr_fallback()
 
-    table_ans, must_abstain = _extract_table_fallback(fb_query, top_sec, active_vocab)
+    table_ans, must_abstain = _extract_table_fallback(
+        fb_query, top_sec, active_vocab, parsed.abbreviations
+    )
     if must_abstain:
         return _hr_fallback()
     if table_ans:
@@ -1184,7 +1296,8 @@ def answer(question: str) -> dict:
     )
 
     try:
-        raw_reply = llm.chat(messages)
+        # Reasoning models spend completion tokens thinking before JSON output; 1600 prevents mid-JSON truncation.
+        raw_reply = llm.chat(messages, max_tokens=1600)
     except RuntimeError:
         return _conservative_fallback(question, retrieval.cleaned_query, parsed, retriever, active_vocab, retrieval)
 

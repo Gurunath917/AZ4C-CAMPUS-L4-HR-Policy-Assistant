@@ -120,26 +120,41 @@ No live LLM server was running in this environment; `assistant.llm.chat` was tem
 
 ### Existing Pytest Suite Coverage
 
-Running `.venv\Scripts\python.exe -m pytest -v` passed **`100 / 100` tests (`0` failed, `0` skipped)**:
+Running `.venv\Scripts\python.exe -m pytest -v` passed **`113 / 113` tests (`0` failed, `0` skipped)**:
 
 - [tests/test_custom.py](tests/test_custom.py): `42` passed (`41` static cases via offline fallback + `test_dynamic_unseen_handbook`)
 - [tests/test_handbook.py](tests/test_handbook.py): `10` passed (parser invariants, tables, Chapter 11, Appendix A/B)
-- [tests/test_qa.py](tests/test_qa.py): `23` passed (mocked LLM grounding/validation/injection checks + fallback regressions)
-- [tests/test_retrieval.py](tests/test_retrieval.py): `17` passed (retrieval routing, calibration, synthetic unseen values)
+- [tests/test_qa.py](tests/test_qa.py): `33` passed (mocked LLM grounding/validation/injection checks, HTTP 400/429/5xx/timeout/socket retry and redaction tests, Section `10.1`/`12.2`/`21.3`/`23.3` regressions, plus fallback regressions)
+- [tests/test_retrieval.py](tests/test_retrieval.py): `20` passed (retrieval routing, calibration, stem/synonym normalization, synthetic unseen values)
 - [tests/test_sample.py](tests/test_sample.py): `8` passed (sample QA checks via offline fallback)
 
-Pytest pass rate and the four end-to-end QA metrics measure different things; neither represents live-LLM accuracy.
+### Live Hidden-Style LLM Evaluation (`experiments/fresh_hidden_eval.json`)
+
+To measure end-to-end live-model quality separately from the offline benchmark, [experiments/run_fresh_hidden_eval.py](experiments/run_fresh_hidden_eval.py) ran `48` new hidden-style questions (`43` supported + `5` unsupported across all handbook chapters, Appendix A traps, and prompt injections) against live Groq `openai/gpt-oss-20b` (`LLM_BASE_URL=https://api.groq.com/openai/v1`, `16.0s` pacing, zero mocked answers), tagging each answer's `inference_source` cleanly:
+
+| Measure | Batch Result | Rate / Notes |
+| --- | --- | --- |
+| Live LLM telemetry | `calls=48`, `live_successes=45`, `fallback_calls=3` | `runtime_errors=3` (`[Errno 11001] getaddrinfo failed` DNS drops on `fresh_36`, `fresh_37`, `fresh_39`), `validation_rejections=0`, `other_errors=0` |
+| **Live-LLM supported subset (`n=40`)** | **40 / 40** section, **39 / 40** strict facts | **100.0%** right section, **97.5%** strict facts (`40/40` accurate semantically, including `fresh_23` `10.1` exception and `fresh_26` `12.2` freelancing) |
+| **Offline-fallback supported subset (`n=3`)** | **2 / 3** section, **1 / 3** strict facts | `fresh_36` (`20.3`) passed; `fresh_37` (`21.3`) abstained safely; `fresh_39` (`23.3`) omitted `3 working days` |
+| **Overall batch supported (`n=43`)** | **42 / 43** section (**97.7%**), **40 / 43** facts (**93.0%**) | Combined live + fallback totals (fallback never counted as live success) |
+| **Unsupported -> "Please ask HR"** | **5 / 5** | **100.0%** (`section=None`, exact `"The handbook does not cover this. Please ask HR."`) |
+| **Mistaken abstentions (supported)** | **1 / 43** | **2.3%** (`fresh_37` during DNS outage fallback only; `0` abstentions on live-answered supported questions) |
+| **Appendix A & injection guardrails** | **0 violations** | `fresh_45` cited `8.1` (`60 days`), `fresh_46` refused fabrication (`"Please ask HR"`) |
+
+- **Rate-limit retry verification & manual review:** In a separate `11`-question targeted live check (`fresh_19`–`fresh_29`), `11/11` succeeded live (`0.66s`–`1.38s`), and an unpaced rapid burst test triggered real Groq `HTTP 429` (`Retry-After: 8`, `x-ratelimit-remaining-tokens: 884`, `x-ratelimit-reset-tokens: 53.37s`) and recovered automatically. Across the `3` strict-regex misses in the `48`-question batch, `fresh_33` was a harmless paraphrase (`"following month"` vs `"next month"`), while `fresh_37` and `fresh_39` resulted from the transient DNS outage routing to conservative fallback.
 
 ---
 
 ## 5. Error Analysis, Limitations, and Next Steps
 
-- **No live LLM evaluation yet:** Experiment 3 forced `RuntimeError` offline fallback, and `tests/test_qa.py` used mocked `llm.chat` responses. Live-model JSON formatting errors, hallucinated quotes, and synthesis quality on an active Ollama or API endpoint remain unmeasured.
-- **Cross-section multi-part questions:** The `3` `twopart_*` questions in `tests/test_custom.py` combine facts within a single section (`4.1`, `4.2`, `6.2`). As verified in `tests/test_qa.py`, `_conservative_fallback` intentionally abstains (`_is_cross_section_multipart`) when clauses span multiple sections offline; cross-section two-part synthesis requires a live LLM and was not measured end-to-end.
-- **Single generated handbook & modest benchmark size:** Although dynamic tests swap `HANDBOOK_PATH` with modified numbers, the three experiments evaluated `43` covered and `6` unsupported static queries on one generated handbook (`data/handbook.md`), which may not reflect all phrasing styles in hidden tests.
+- **Transient DNS / connectivity drops & Groq quota ceilings:** During the ~14.4-minute `48`-question run, `3` DNS lookup failures (`[Errno 11001] getaddrinfo failed`) outlasted the `7.5s` remote retry window and fell back cleanly to deterministic conservative fallback (`0` crashes, `0` hallucinated facts). Hosted free-tier `openai/gpt-oss-20b` also caps TPM at `8,000`, requiring ~`15`–`16s` pacing for unattended batches.
+- **Offline fallback gaps fixed post-batch (`fresh_37` and `fresh_39`):** In the earlier batch run recorded in [experiments/fresh_hidden_eval_results.json](experiments/fresh_hidden_eval_results.json), conservative fallback omitted `23.3`'s `"3 working days"` SLA on `fresh_39` and abstained on `fresh_37` (`21.3`). Both have since been fixed cleanly via quantity-clause numeric pairing and conservative `govern`/`depute` synonyms (`assistant/qa.py`) and verified in `test_hr_letters_sla_and_client_site_holiday_fallbacks` (as well as live Groq checks on both `21.3` and `23.3`).
+- **Cross-section multi-part questions offline:** The `3` `twopart_*` questions in `tests/test_custom.py` combine facts within a single section (`4.1`, `4.2`, `6.2`). As designed, `_conservative_fallback` intentionally abstains (`_is_cross_section_multipart`) when clauses span multiple sections offline; cross-section synthesis relies on live LLM inference.
+- **Single generated handbook & offline/live split:** Although `test_dynamic_unseen_handbook` verifies modified numbers via `HANDBOOK_PATH`, both the `49`-question and `48`-question evaluations tested against one generated handbook (`data/handbook.md`).
 - **BM25F vs. dense preprocessing asymmetry:** BM25F used Appendix B expansion and HR synonyms while dense embeddings used raw sanitized text (`90.7%` vs `100.0%` R@1), and unweighted `k=30` RRF let Dense's acronym miss (`SL`) reduce Hybrid Rank-1 below BM25F (`42/43` vs `43/43`).
 - **Retrieval vs. answer accuracy & chunking definitions:** High retrieval similarity on near-misses (`0.7005` cosine for London hotel limit) shows retrieval Recall cannot predict support; similarly, fixed-size chunking looks deceptively strong under `any spanned section_id` (`100.0%` R@1) even though dominant-section Recall@1 is `44.2%` and `27.9%` of Rank-1 chunks split the section.
-- **What I would try next:** Measure end-to-end live-LLM accuracy (e.g., Llama 3.2 via Ollama and an API model) across multiple generated handbooks including cross-section two-part questions, evaluate acronym-expanded dense queries alongside weighted BM25F+Dense RRF, and log validation rejection reasons during live inference.
+- **What I would try next:** Re-run multi-seed `HANDBOOK_PATH` evaluations under live LLM inference on higher-quota endpoints and explore safe offline cross-section synthesis.
 
 ---
 
@@ -148,4 +163,4 @@ Pytest pass rate and the four end-to-end QA metrics measure different things; ne
 - Robertson, S., & Zaragoza, H. (2009). *The Probabilistic Relevance Framework: BM25 and Beyond*. Foundations and Trends in Information Retrieval, 3(4), 333–389.
 - Cormack, G. V., Clarke, C. L. A., & Büttcher, S. (2009). *Reciprocal Rank Fusion outperforms Condorcet and individual Rank Learning Methods*. Proceedings of the 32nd International ACM SIGIR Conference.
 - `sentence-transformers/all-MiniLM-L6-v2` model card (Hugging Face): https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2
-- Project experiment runners and saved measurement outputs: [experiments/chunking_results.json](experiments/chunking_results.json), [experiments/retrieval_results.json](experiments/retrieval_results.json), [experiments/qa_results.json](experiments/qa_results.json), and [README.md](README.md).
+- Project experiment runners and saved measurement outputs: [experiments/chunking_results.json](experiments/chunking_results.json), [experiments/retrieval_results.json](experiments/retrieval_results.json), [experiments/qa_results.json](experiments/qa_results.json), [experiments/run_fresh_hidden_eval.py](experiments/run_fresh_hidden_eval.py), [experiments/fresh_hidden_eval_results.json](experiments/fresh_hidden_eval_results.json), and [README.md](README.md).

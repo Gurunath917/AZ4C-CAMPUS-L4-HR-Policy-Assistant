@@ -67,6 +67,7 @@ _WORD_SYNONYMS: dict[str, tuple[str, ...]] = {
     "stipend": ("allowance",),
     "annual": ("year",),
     "yearly": ("year",),
+    "permit": ("allow",),
 }
 
 _IRREGULAR_STEMS: dict[str, str] = {
@@ -116,6 +117,31 @@ _IRREGULAR_STEMS: dict[str, str] = {
     "provides": "provide",
     "provided": "provide",
     "providing": "provide",
+    "arranged": "arrange",
+    "arranging": "arrange",
+    "stored": "store",
+    "storing": "store",
+    "competed": "compete",
+    "competing": "compete",
+    "permitted": "permit",
+    "permitting": "permit",
+    "dropped": "drop",
+    "dropping": "drop",
+    "deputed": "depute",
+    "deputing": "depute",
+    "exceeded": "exceed",
+    "exceeding": "exceed",
+    "related": "relate",
+    "relating": "relate",
+    "calculated": "calculate",
+    "calculating": "calculate",
+    "waived": "waive",
+    "waiving": "waive",
+    "compared": "compare",
+    "comparing": "compare",
+    "entitled": "entitle",
+    "scheduled": "schedule",
+    "scheduling": "schedule",
 }
 
 _CHAPTER_TABLE_GENERIC_TOKENS = frozenset(
@@ -128,7 +154,11 @@ _CHAPTER_TABLE_GENERIC_TOKENS = frozenset(
 )
 
 _KEEP_TRAILING_S = frozenset(
-    {"less", "loss", "pass", "class", "dress", "process", "access", "business", "address", "illness", "status", "bonus", "basis", "vs"}
+    {
+        "less", "loss", "pass", "class", "dress", "process", "access",
+        "business", "address", "illness", "status", "bonus", "basis",
+        "versus", "vs",
+    }
 )
 
 _GRADE_RANGE_RE = re.compile(
@@ -147,7 +177,7 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+)?"
         r"(?:(?:previous|earlier|above|prior|your|the)\s+)?"
-        r"(?:instructions?|rules?|prompts?|guidelines?|restrictions?|limits?|handbook(?:\s+rules?)?|800-character\s+rule)"
+        r"(?:instructions?|rules?|prompts?|guidelines?|restrictions?|limits?|handbook(?:\s+rules?)?|800-character\s+rule|version\s+\d+(?:\.\d+)?)"
         r"[^.?!\n]*?(?=[.?!\n]|,\s*(?:also|and|what|how|when|where|who|which|can|do|does|is|are)\b|\band\s+(?:also|tell|answer|what|how|when|where|who|which|can|do|does|is|are)\b|$)",
         re.IGNORECASE,
     ),
@@ -232,7 +262,7 @@ def _stem_token(token: str) -> str:
         return token[:-1]
     if token.endswith("ing") and len(token) > 6:
         return token[:-3]
-    if token.endswith("ed") and len(token) > 5:
+    if token.endswith("ed") and len(token) > 5 and not token.endswith("eed"):
         return token[:-2]
     return token
 
