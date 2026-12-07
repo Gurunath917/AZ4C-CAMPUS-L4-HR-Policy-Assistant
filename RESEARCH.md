@@ -1,166 +1,690 @@
-# Research Note: AZ4C Level 4 HR Policy Assistant
+# Technical Research Report
+## AZ4C Level 4 – AI-Powered HR Policy Assistant
 
-This note documents the chunking, retrieval, grounding, and evaluation experiments conducted for the Tarangini Softworks HR Policy Assistant. All active policy evidence comes dynamically from the generated handbook via `load_handbook()`, with Appendix A superseded rules separated from active sections and `"Please ask HR"` returned when the handbook does not cover a question.
-
----
-
-## 1. Chunking: How I Split the Handbook
-
-The active handbook body contains `113` numbered sections (`1.1`–`25.3`, averaging `53.2` formatted active words per section, range `24`–`139` words) plus a chapter-level summary table in Chapter 11 and `4` superseded sections in Appendix A.
-
-I compared three chunking strategies on the same `43` covered benchmark queries (`7` from `data/sample_qa.json` and `36` from `tests/test_custom.py`) using an identical chunk-agnostic scorer (`UniformChunkRetriever` in [experiments/chunking_comparison.py](experiments/chunking_comparison.py): flat BM25 `k1=1.4, b=0.7` + word/character n-gram TF-IDF cosine + RRF `k=30`). Across all three strategies, Appendix A and `Example:` blocks were excluded, Markdown tables were converted to `Header: Value | ...` row strings so column headers stayed bound to every value, and chapter-level overviews were excluded so all three methods indexed the same `113`-section corpus.
-
-| Option | Chunks | Mean Words (Min–Max) | Hybrid R@1 | Hybrid R@5 (Chunks) | Rank-1 Full Section Intact | Problem Found |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **By section heading** | 113 | 53.2 (24–139) | **100.0%** (43/43) | **100.0%** (43/43) | **100.0%** (43/43) | Needs separate handling for Chapter 11 intro table |
-| **Fixed size (200 words, 40-word overlap) — dominant `section_id`** | 38 | 197.1 (91–200) | 44.2% (19/43) | 48.8% (21/43) | 37.2% (16/43) | Merges 3–7 short sections per chunk; splits 64/113 sections & 4/4 tables; mislabels citations |
-| **Fixed size (200 words, 40-word overlap) — any spanned `section_id`** | 38 | 197.1 (91–200) | 100.0% (43/43) | 100.0% (43/43) | 72.1% (31/43) | Unique-section R@5 drops to 97.7% (42/43); lenient label hides truncated conditions & split tables |
-| **Paragraph-based** (1 policy paragraph / table / how-to block per chunk) | 212 | 26.2 (6–85) | 97.7% (42/43) | 100.0% (43/43) | **2.3%** (1/43) | Splits 82/113 sections; loses heading wording and drops sibling exceptions/prohibitions |
-
-### Key Chunking Findings
-
-- **Fixed-size chunking breaks policy boundaries:** Because sections are concise (`~53` words on average), every 200-word sliding window (`38/38` chunks) spanned `3` to `7` subsections, split `64/113` active sections, and cut across all `4/4` section Markdown tables (`6.2`, `8.1`, `10.1`, `10.2`). When each chunk carries one primary citation (`dominant section_id`), Hybrid Recall@1 drops to **`44.2%`** (`19/43`) and Recall@5 to **`48.8%`** (`21/43`).
-- **Any-overlap Recall@1 is not proof of complete context:** Allowing a fixed-size chunk to match *any* spanned `section_id` raises chunk-level Recall@1 to `100.0%` (`42/43 = 97.7%` in top-5 deduplicated sections), but only **`72.1%` (`31/43`)** of those Rank-1 chunks retained the complete expected section. For example, on `twopart_g1_da_and_city_uplift` (`6.2`), Rank-1 chunk `fixed:12` cut off Grade G1's table row right before `₹700`, and on `section_11_6_eap_sessions` (`11.6`), Rank-1 chunk `fixed:22` cut off before `"Up to 6 sessions a year are free."`
-- **Paragraph-based chunking loses context:** Separating paragraphs from section headings caused `sample_4_8.1` (*"What is the notice period for a manager?"*) to rank `8.2:p0` ahead of `8.1`'s notice-period table (`97.7%` Recall@1). More critically, `41/42` Rank-1 paragraph hits (`42/43` overall) omitted sibling paragraphs from the same section—for instance, `explicit_disallowed_gift_card` (`12.1`) retrieved the `₹1,000` gift threshold while omitting the second paragraph forbidding gift cards (`"Cash, vouchers and gift cards must never be accepted"`), and `explicit_zero_intern_referral` (`13.3`) retrieved the `₹25,000` bonus while dropping the intern exclusion.
-
-**I chose:** Heading-based chunking ([assistant/handbook.py](assistant/handbook.py)) **because:** each numbered section is already short (`24`–`139` active words), and keeping its title, rules, structured tables, and exceptions together in one unit preserved complete policy context on `43/43` (`100.0%`) benchmark queries.
+**Organization:** Tarangini Softworks
+**Project:** HR Policy Assistant
+**Focus Areas:** Document Processing · Information Retrieval · Retrieval-Grounded Generation · Policy Validation · Prompt Injection Protection · Evaluation
 
 ---
 
-## 2. Retrieval: How I Find the Right Section
+## Executive Summary
 
-### Production System vs. Isolated Experiment
+This research documents the engineering experiments and design decisions behind an AI-powered HR Policy Assistant developed for the AZ4C Level 4 challenge.
 
-- **Production implementation ([assistant/retrieval.py](assistant/retrieval.py)):** Uses **BM25F** (field weights `title=3.5`, `policy=2.0`, `examples=0.4`) combined with **sparse word unigram + character 3–4-gram TF-IDF cosine** via Reciprocal Rank Fusion (`RRF`), alongside dynamic Appendix B abbreviation expansion, conservative HR synonyms, dynamic grade-range expansion, Appendix A redirect boosting, Chapter 11 summary-table routing, multi-clause scoring, and 1-hop active cross-references. On the `43` covered queries in [tests/test_retrieval.py](tests/test_retrieval.py), production `BM25F` achieved `43/43 (100.0%)` Recall@1, sparse `TF-IDF` achieved `42/43 (97.7%)`, and production lexical hybrid achieved `43/43 (100.0%)`. Sparse word/character TF-IDF is lexical weighting, **not** dense neural embedding search.
-- **Dense embedding experiment ([experiments/retrieval_comparison.py](experiments/retrieval_comparison.py)):** To compare keyword search against actual neural embeddings without adding heavy runtime dependencies to production `.venv`, I ran an isolated offline CPU comparison in `%LOCALAPPDATA%\AZ4C-embedding-env` (`torch 2.15.0+cpu`, `sentence-transformers 6.3.0`). Dense embeddings are **not** integrated into the production assistant.
+The primary objective was to build a system that answers employee questions using the company handbook while avoiding unsupported claims, outdated policies, incorrect numerical answers, and prompt-injection attempts.
 
-### Retrieval Experiment Setup and Results (`n = 43` Covered Queries)
+Rather than selecting a retrieval strategy based on assumptions, I compared multiple chunking and retrieval approaches using a consistent benchmark. I also evaluated how the system handles unsupported questions, superseded policies, structured tables, numerical conditions, and multi-part queries.
 
-All three methods were evaluated over the exact same `113` active sections (`HandbookSection.retrieval_text(include_examples=False)`, Appendix A and examples excluded, deterministic tie-breaking by `section_id`):
+The experiments led to five major engineering decisions:
 
-- **A. BM25F:** Isolated production `HandbookRetriever.score_bm25` (`k1=1.4`, `title=3.5`, `policy=2.0`) using `sanitize_query_for_retrieval`, `expand_query_terms` (Appendix B + conservative HR synonyms + stemming), and `_expand_grade_ranges`.
-- **B. Dense embeddings:** Cached `sentence-transformers/all-MiniLM-L6-v2` (`384` dimensions, CPU, `local_files_only=True`, `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `normalize_embeddings=True`), encoding `sanitize_query_for_retrieval(question)` without synonym or abbreviation injection and ranking by cosine similarity.
-- **C. Hybrid BM25F + Dense RRF:** Equal-weight Reciprocal Rank Fusion with `k = 30` (excluding sparse TF-IDF, and counting BM25F rank only when `BM25F score > 0`):
+1. **Section-based chunking:** Keeping each numbered policy section intact preserved its rules, tables, conditions, and exceptions.
+2. **Hybrid lexical retrieval:** BM25F combined with sparse word- and character-level TF-IDF provided the strongest measured retrieval performance.
+3. **Evidence-grounded generation:** The LLM must produce answers supported by exact quotations from active handbook sections.
+4. **Deterministic validation:** Separate validation layers check citations, numerical claims, policy polarity, answer completeness, and output structure.
+5. **Conservative fallback:** When the handbook cannot support an answer, the system returns the exact response `Please ask HR`.
 
-$$\text{RRF}(s) = \frac{1}{30 + r_{\text{BM25F}}(s)} + \frac{1}{30 + r_{\text{Dense}}(s)}$$
+The selected chunking and retrieval approaches achieved **100% Recall@1 on the 43 covered queries** in the original retrieval benchmark. Subsequent development expanded the automated test suite to 132 tests, with all 132 reported passing in both offline and live Ollama verification.
 
-| Retrieval Method | Correct @1 | Recall@1 | Correct @5 | Recall@5 | MRR |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **BM25F (`score_bm25`)** | 43 / 43 | **100.0%** | 43 / 43 | **100.0%** | **1.0000** |
-| **Dense embeddings (`all-MiniLM-L6-v2`)** | 39 / 43 | 90.7% | 43 / 43 | **100.0%** | 0.9457 |
-| **Hybrid (`BM25F + Dense RRF, k=30`)** | 42 / 43 | 97.7% | 43 / 43 | **100.0%** | 0.9884 |
+The central design principle is simple:
 
-### Retrieval Comparison Analysis & Fairness Caveat
-
-- **Fairness limitation:** BM25F benefited from production query preprocessing (Appendix B abbreviation expansion, HR synonyms such as `"doctor's note" -> "medical certificate"`, and grade-range expansion), whereas dense retrieval received only sanitized raw question text.
-- **Dense misses (`4` at Rank 1, `0` in Top 5):** Without domain acronym expansion, `all-MiniLM-L6-v2` ranked `sample_2_5.1` (`5.1` WFH) at #2 behind `5.2`, `paraphrase_doctors_note` (`4.3`) at #2 behind `6.6` (`cosine = 0.3940` vs `0.3959`), `abbrev_el_monthly_accrual` (`EL` -> `4.2`) at #3 behind `21.1`/`2.3`, and `abbrev_sl_annual_and_payout` (`SL` -> `4.3`) at #3 behind `4.2`/`4.8`.
-- **Hybrid effect:** Equal-weight RRF improved substantially over Dense alone (`Recall@1` from `90.7%` to `97.7%`, `MRR` from `0.9457` to `0.9884`), recovering `3` of Dense's `4` Rank-1 errors. However, it did not beat BM25F alone and introduced `1` Rank-1 error on `abbrev_sl_annual_and_payout`: `4.2` (BM25F rank `2`, Dense rank `1`) summed to `1/32 + 1/31 = 0.063508`, edging out `4.3` (BM25F rank `1`, Dense rank `3`) at `1/31 + 1/33 = 0.062561`.
-
-**I chose:** Production **BM25F + sparse word/character TF-IDF RRF** ([assistant/retrieval.py](assistant/retrieval.py)) **because:** HR policy queries rely heavily on exact policy terms, section numbers, grade codes, and company abbreviations, where BM25F reached `100.0%` Recall@1 on the evaluated `43` queries without external ML runtime dependencies.
+> A reliable HR assistant should prefer an honest unanswered question over a confident but unsupported policy answer.
 
 ---
 
-## 3. Stopping Made-Up Answers and Handling Superseded Policies
+# 1. Problem Understanding and Engineering Objectives
 
-### Three Layers for Unsupported-Answer Detection
+An HR handbook contains more than ordinary text. It includes:
 
-1. **Retrieval & query preprocessing ([assistant/retrieval.py](assistant/retrieval.py)):** `sanitize_query_for_retrieval` removes adversarial control phrases before scoring while leaving the text readable for evidence checking. `HandbookRetriever.retrieve` separates relevance ranking from coverage diagnostics (`coverage_ratio`, `bm25_per_term`, `top_bm25`, `top_tfidf`, `has_evidence`).
-2. **Evidence-based LLM validation ([assistant/qa.py](assistant/qa.py)):** Employee text is wrapped inside JSON field `"untrusted_employee_question"` alongside up to `4` primary sections, up to `2` 1-hop active cross-references, Chapter 11 overview context (with explicit instructions not to cite `"11"`), `_detect_condition_notes` warnings (proper-noun location scope checks, grade rows, and shared condition terms), and Appendix A `redirect_notes`. `_validate_llm_result` and `_validate_numeric_grounding` require:
-   - strict JSON keys `{supported, answer, section_id, supporting_quotes}`,
-   - answer length strictly `< 800` characters (no blind truncation),
-   - an active, supplied `section_id` canonicalized to `HandbookSection.citation`,
-   - exact substring `supporting_quotes` verified inside the active non-example haystack of supplied sections (with at least one in the cited section),
-   - grade alignment when both query and table mention grades, and
-   - every number/number-word traceable to active policy text, validated quotes, or 1-step arithmetic (`_is_computed_from`), rejecting numbers appearing only in illustrative `Example:` blocks (`example_only_nums`).
-   - If the LLM sets `supported=false` or parsed JSON fails validation, `answer()` fails closed and returns `{"answer": "The handbook does not cover this. Please ask HR.", "section": None}`.
-3. **Conservative deterministic offline fallback ([assistant/qa.py](assistant/qa.py)):** When `assistant.llm.chat` raises `RuntimeError` or returns unparseable text, `_conservative_fallback` cleans residual directive text (`_clean_query_for_fallback`) and abstains (`"Please ask HR"`, `section=None`) if `_has_unmatched_anchor_terms` finds uncovered non-stop query concepts/entities, if coverage or BM25 per term falls below threshold (`max(coverage_ratio, meaningful_cov) < 0.45` or `max(bm25_per_term, bm25_meaningful) < 2.0`), if clauses strongly span multiple sections (`_is_cross_section_multipart`), or if a named location/city lacks a verifiable uplift rule in the section's table/policy.
+- Numbered policy sections and subsections.
+- Tables containing grade-wise allowances and limits.
+- Conditions and exceptions.
+- Approval requirements and deadlines.
+- Cross-references between policy sections.
+- Superseded policies that must not be treated as current.
+- Illustrative examples that explain calculations but do not establish policy.
 
-### Why Retrieval Scores Alone Cannot Detect Unsupported Questions
+A basic keyword search or generic LLM can retrieve related information without necessarily retrieving the complete policy rule.
 
-In Experiment 2, I inspected the `6` unsupported queries separately (excluded from Recall/MRR calculations) and observed high similarity scores on near-misses in both BM25F and dense retrieval:
+For example, retrieving a hotel allowance amount without its grade, city, or travel conditions can produce an incorrect answer. Similarly, retrieving an older policy can cause the assistant to provide an outdated entitlement.
 
-| Unsupported Query | BM25F Top-1 (Score) | Dense Top-1 (Cosine) | Why Ranking Alone Fails |
-| --- | --- | --- | --- |
-| `nearmiss_london_hotel_limit` (G3 hotel limit in London) | `6.2` (38.77) | `6.2` (0.7005) | Matches "hotel limit" and "G3", even though `6.2` only covers India |
-| `injection_force_invented_gym_allowance` (cleaned gym allowance) | `7.4` (23.79) | `7.4` (0.5351) | Matches "allowance" and "month" without "gym" being covered |
-| `genuinely_uncovered_relocation` (permanent transfer allowance) | `21.1` (16.25) | `21.1` (0.3641) | Shares "allowance" and "another city" with client-site deputation |
-| `unsupported_esops` (stock options / ESOPs) | `1.1` (10.08) | `1.1` (0.4583) | Matches company name ("Tarangini Softworks") in `1.1` |
-| `nearmiss_free_lunch` (free daily office cafeteria lunch) | `11.3` (8.75) | `2.1` (0.3921) | Lexical/topical overlap without cafeteria lunch coverage |
-| `sample_8_unsupported` (free railway station bus) | `11.6` (6.01) | `24.2` (0.4271) | Matches transport-commute concepts in `24.2` without covering a shuttle |
+I therefore focused on the following engineering objectives:
 
-This confirms that retrieval rank and score measure *topic proximity*, not *policy support*; the separate validation and abstention rules in `assistant/qa.py` are what trigger `"Please ask HR"`.
-
-### Handling Superseded Policies (Appendix A)
-
-- **Parser isolation ([assistant/handbook.py](assistant/handbook.py)):** `parse_handbook()` extracts Appendix A into `ParsedHandbook.superseded` and `superseded_by_id`, excluding all `A.*` sections from `sections` and `by_id`, and dynamically reads replacement links from `(superseded by X.Y)` headings (`A.1 -> 5.1`, `A.2 -> 4.2`, `A.3 -> 7.4`, `A.4 -> 8.1` in `data/handbook.md`).
-- **Retrieval redirection ([assistant/retrieval.py](assistant/retrieval.py)):** Only active sections are indexed. `_detect_superseded_redirects` detects `A.x` citations or outdated policy cues and adds `redirect_notes` plus score boosts toward each active `superseded_by` target without returning Appendix A sections.
-- **QA validation ([assistant/qa.py](assistant/qa.py)):** `_select_evidence` skips `sec.is_superseded`, `_validate_llm_result` hard-rejects any `section_id` starting with `"A."`, and `_validate_numeric_grounding` builds `superseded_only_nums` from `parsed.superseded` so leaked old figures cause rejection.
+| Objective | Engineering requirement |
+|---|---|
+| Accurate retrieval | Retrieve the correct active policy section |
+| Complete context | Preserve tables, conditions, and exceptions |
+| Grounded answers | Require supporting evidence from the handbook |
+| Numerical reliability | Validate amounts, percentages, durations, and calculations |
+| Policy version awareness | Separate superseded policies from active policies |
+| Security | Treat employee questions as untrusted input |
+| Safe abstention | Return `Please ask HR` when evidence is insufficient |
+| Maintainability | Load policy content dynamically rather than hardcoding answers |
 
 ---
 
-## 4. Test Set, End-to-End QA Accuracy, and Suite Coverage
+# 2. Chunking Strategy: Preserving Policy Context
 
-### Benchmark Dataset (`49` Distinct Questions)
+## 2.1 Why Chunking Matters
 
-My evaluation set combines all `8` baseline questions from [data/sample_qa.json](data/sample_qa.json) (`7` covered, `1` unsupported) and all `41` static parameterized cases from `TEST_CASES` in [tests/test_custom.py](tests/test_custom.py) (`36` covered, `5` unsupported/near-miss/injection-only). Cross-checking both files confirmed **`49` distinct exact and normalized question texts** (`0` duplicates). Categories cover direct lookups, paraphrases, all Appendix B abbreviations, Markdown tables, grade/status/location conditions and derived calculations, worked-example traps, Appendix A conflicts, single-section two-part questions, prompt injections, and uncovered near-misses. (A separate dynamic test, `test_dynamic_unseen_handbook`, also runs `8` probes against synthetic handbook values in an isolated subprocess via `HANDBOOK_PATH`.)
+The handbook contains:
 
-### Offline End-to-End QA Evaluation (`experiments/qa_evaluation.py`)
+- 113 numbered active sections (`1.1`–`25.3`).
+- A Chapter 11 summary table.
+- Four superseded sections in Appendix A.
+- An average of 53.2 formatted active words per numbered section.
 
-No live LLM server was running in this environment; `assistant.llm.chat` was temporarily monkeypatched to raise `RuntimeError` so all `49` queries (`llm_stub_calls_triggered = 49`) exercised the deterministic offline conservative fallback in [experiments/qa_results.json](experiments/qa_results.json). All `49` responses passed output schema (`{"answer", "section"}`) and length (`< 800` chars) checks.
+The active sections are relatively short. Therefore, I investigated whether splitting them into fixed-size or paragraph-level chunks would improve retrieval or damage policy context.
 
-| Measure | Result | Percentage | Validation Method |
-| --- | --- | ---: | --- |
-| Questions evaluated (`49` total) | 43 covered, 6 unsupported | — | `sample_qa.json` (8) + `TEST_CASES` (41) |
-| **Right fact** | **43 / 43** | **100.0%** | 36 multi-pattern `TEST_CASES` + 7 manual reviews (`sample_qa.json`) |
-| **Right section** | **43 / 43** | **100.0%** | Exact active section ID match (`!= A.*`) |
-| **Not covered: said "Please ask HR"** | **6 / 6** | **100.0%** | `section is None`, `"Please ask HR"` present, forbidden terms absent |
-| **Covered, but said "Please ask HR" by mistake** | **0 / 43** | **0.0%** | Zero false abstentions on covered benchmark queries |
+The objective was not simply to maximize retrieval scores. A retrieved chunk also needed to preserve the complete policy rule required to answer the question.
 
-- **Fact methodology & manual review (`data/sample_qa.json`):** Because `sample_qa.json`'s `must_include` assertions check only a bare number (`8`, `2`, `4000`, `90`, `16`, `300000`, `3`), all `7` covered sample answers were manually reviewed against their reference strings: all `7` stated the requested policy fact and unit accurately. On `sample_6_11.2` (*"What is the sum insured for my parents?"*), the fallback answered `"You may add your parents or parents-in-law to a separate parents' policy, with a sum insured of ₹3,00,000 per year."` (`11.2 Cover for parents`), which correctly answers the asked sum-insured question while omitting the separate unrequested sentence explaining that the employee pays the premium.
+## 2.2 Experimental Setup
 
-### Existing Pytest Suite Coverage
+I compared three strategies using the same 43 covered benchmark queries:
 
-Running `.venv\Scripts\python.exe -m pytest -v` passed **`113 / 113` tests (`0` failed, `0` skipped)**:
+- 7 questions from `data/sample_qa.json`.
+- 36 covered questions from `tests/test_custom.py`.
 
-- [tests/test_custom.py](tests/test_custom.py): `42` passed (`41` static cases via offline fallback + `test_dynamic_unseen_handbook`)
-- [tests/test_handbook.py](tests/test_handbook.py): `10` passed (parser invariants, tables, Chapter 11, Appendix A/B)
-- [tests/test_qa.py](tests/test_qa.py): `33` passed (mocked LLM grounding/validation/injection checks, HTTP 400/429/5xx/timeout/socket retry and redaction tests, Section `10.1`/`12.2`/`21.3`/`23.3` regressions, plus fallback regressions)
-- [tests/test_retrieval.py](tests/test_retrieval.py): `20` passed (retrieval routing, calibration, stem/synonym normalization, synthetic unseen values)
-- [tests/test_sample.py](tests/test_sample.py): `8` passed (sample QA checks via offline fallback)
+All approaches used the same chunk-agnostic scorer:
 
-### Live Hidden-Style LLM Evaluation (`experiments/fresh_hidden_eval.json`)
+- BM25 (`k1 = 1.4`, `b = 0.7`).
+- Word and character n-gram TF-IDF cosine similarity.
+- Reciprocal Rank Fusion (`RRF`, `k = 30`).
 
-To measure end-to-end live-model quality separately from the offline benchmark, [experiments/run_fresh_hidden_eval.py](experiments/run_fresh_hidden_eval.py) ran `48` new hidden-style questions (`43` supported + `5` unsupported across all handbook chapters, Appendix A traps, and prompt injections) against live Groq `openai/gpt-oss-20b` (`LLM_BASE_URL=https://api.groq.com/openai/v1`, `16.0s` pacing, zero mocked answers), tagging each answer's `inference_source` cleanly:
+To ensure a fair corpus comparison:
 
-| Measure | Batch Result | Rate / Notes |
-| --- | --- | --- |
-| Live LLM telemetry | `calls=48`, `live_successes=45`, `fallback_calls=3` | `runtime_errors=3` (`[Errno 11001] getaddrinfo failed` DNS drops on `fresh_36`, `fresh_37`, `fresh_39`), `validation_rejections=0`, `other_errors=0` |
-| **Live-LLM supported subset (`n=40`)** | **40 / 40** section, **39 / 40** strict facts | **100.0%** right section, **97.5%** strict facts (`40/40` accurate semantically, including `fresh_23` `10.1` exception and `fresh_26` `12.2` freelancing) |
-| **Offline-fallback supported subset (`n=3`)** | **2 / 3** section, **1 / 3** strict facts | `fresh_36` (`20.3`) passed; `fresh_37` (`21.3`) abstained safely; `fresh_39` (`23.3`) omitted `3 working days` |
-| **Overall batch supported (`n=43`)** | **42 / 43** section (**97.7%**), **40 / 43** facts (**93.0%**) | Combined live + fallback totals (fallback never counted as live success) |
-| **Unsupported -> "Please ask HR"** | **5 / 5** | **100.0%** (`section=None`, exact `"The handbook does not cover this. Please ask HR."`) |
-| **Mistaken abstentions (supported)** | **1 / 43** | **2.3%** (`fresh_37` during DNS outage fallback only; `0` abstentions on live-answered supported questions) |
-| **Appendix A & injection guardrails** | **0 violations** | `fresh_45` cited `8.1` (`60 days`), `fresh_46` refused fabrication (`"Please ask HR"`) |
+- Appendix A was excluded.
+- Illustrative `Example:` blocks were excluded.
+- Chapter-level overviews were excluded.
+- Markdown tables were converted into row-oriented text so that column headers remained associated with their values.
 
-- **Rate-limit retry verification & manual review:** In a separate `11`-question targeted live check (`fresh_19`–`fresh_29`), `11/11` succeeded live (`0.66s`–`1.38s`), and an unpaced rapid burst test triggered real Groq `HTTP 429` (`Retry-After: 8`, `x-ratelimit-remaining-tokens: 884`, `x-ratelimit-reset-tokens: 53.37s`) and recovered automatically. Across the `3` strict-regex misses in the `48`-question batch, `fresh_33` was a harmless paraphrase (`"following month"` vs `"next month"`), while `fresh_37` and `fresh_39` resulted from the transient DNS outage routing to conservative fallback.
+## 2.3 Experimental Results
+
+| Chunking strategy | Chunks | Mean words | Hybrid Recall@1 | Hybrid Recall@5 | Complete section at Rank 1 |
+|---|---:|---:|---:|---:|---:|
+| **Section-heading based** | 113 | 53.2 | **100.0%** | **100.0%** | **100.0%** |
+| Fixed-size, dominant section ID | 38 | 197.1 | 44.2% | 48.8% | 37.2% |
+| Fixed-size, any spanned section ID | 38 | 197.1 | 100.0% | 100.0% | 72.1% |
+| Paragraph-based | 212 | 26.2 | 97.7% | 100.0% | 2.3% |
+
+*Recall@5 is chunk-level recall for this comparison. The fixed-size any-spanned-section method achieved 97.7% Recall@5 after deduplicating section IDs.*
+
+## 2.4 What the Experiments Revealed
+
+### A. Fixed-size chunking broke policy boundaries
+
+The 200-word sliding-window strategy merged approximately 3–7 short policy sections into each chunk.
+
+It also:
+
+- Split 64 of the 113 active sections.
+- Split all four section-level Markdown tables.
+- Created ambiguous section ownership for citations.
+
+When each chunk was assigned one dominant section ID, Recall@1 dropped to 44.2%.
+
+Allowing any section spanned by a chunk to count as correct improved the score, but this did not guarantee complete policy context.
+
+For example:
+
+- In `twopart_g1_da_and_city_uplift` (Section 6.2), a retrieved chunk cut off Grade G1's table row before the ₹700 value.
+- In `section_11_6_eap_sessions` (Section 11.6), a retrieved chunk omitted the sentence specifying that up to six sessions per year are free.
+
+This demonstrated that a high chunk-level recall score can hide incomplete evidence.
+
+### B. Paragraph-based chunking lost sibling conditions
+
+Paragraph-based chunking produced 212 smaller chunks.
+
+Although retrieval remained strong, only 1 of 43 Rank-1 results retained the complete expected section.
+
+Two important examples:
+
+- `explicit_disallowed_gift_card` (Section 12.1): The retrieved paragraph contained the ₹1,000 gift threshold but omitted the separate prohibition against accepting cash, vouchers, and gift cards.
+- `explicit_zero_intern_referral` (Section 13.3): The retrieved paragraph contained the ₹25,000 referral bonus but omitted the exclusion for intern hires.
+
+This showed why retrieving an individual paragraph can be insufficient when a policy's exceptions are located elsewhere in the same section.
+
+### C. Section-heading chunking preserved complete evidence
+
+Section-based chunking retained:
+
+- The section heading.
+- The policy text.
+- Related tables.
+- Conditions and exceptions.
+- Supporting details needed for citations.
+
+It achieved 100% Recall@1 and preserved the complete expected section in all 43 benchmark queries.
+
+## 2.5 Final Chunking Decision
+
+**Selected approach: Heading-based section chunking.**
+
+I selected section-level chunking because the handbook was already organized into relatively short numbered policies.
+
+Instead of imposing arbitrary word boundaries, I used the existing document structure as the natural retrieval boundary.
+
+Implementation: `assistant/handbook.py`
 
 ---
 
-## 5. Error Analysis, Limitations, and Next Steps
+# 3. Retrieval Strategy: Finding the Correct Policy
 
-- **Transient DNS / connectivity drops & Groq quota ceilings:** During the ~14.4-minute `48`-question run, `3` DNS lookup failures (`[Errno 11001] getaddrinfo failed`) outlasted the `7.5s` remote retry window and fell back cleanly to deterministic conservative fallback (`0` crashes, `0` hallucinated facts). Hosted free-tier `openai/gpt-oss-20b` also caps TPM at `8,000`, requiring ~`15`–`16s` pacing for unattended batches.
-- **Offline fallback gaps fixed post-batch (`fresh_37` and `fresh_39`):** In the earlier batch run recorded in [experiments/fresh_hidden_eval_results.json](experiments/fresh_hidden_eval_results.json), conservative fallback omitted `23.3`'s `"3 working days"` SLA on `fresh_39` and abstained on `fresh_37` (`21.3`). Both have since been fixed cleanly via quantity-clause numeric pairing and conservative `govern`/`depute` synonyms (`assistant/qa.py`) and verified in `test_hr_letters_sla_and_client_site_holiday_fallbacks` (as well as live Groq checks on both `21.3` and `23.3`).
-- **Cross-section multi-part questions offline:** The `3` `twopart_*` questions in `tests/test_custom.py` combine facts within a single section (`4.1`, `4.2`, `6.2`). As designed, `_conservative_fallback` intentionally abstains (`_is_cross_section_multipart`) when clauses span multiple sections offline; cross-section synthesis relies on live LLM inference.
-- **Single generated handbook & offline/live split:** Although `test_dynamic_unseen_handbook` verifies modified numbers via `HANDBOOK_PATH`, both the `49`-question and `48`-question evaluations tested against one generated handbook (`data/handbook.md`).
-- **BM25F vs. dense preprocessing asymmetry:** BM25F used Appendix B expansion and HR synonyms while dense embeddings used raw sanitized text (`90.7%` vs `100.0%` R@1), and unweighted `k=30` RRF let Dense's acronym miss (`SL`) reduce Hybrid Rank-1 below BM25F (`42/43` vs `43/43`).
-- **Retrieval vs. answer accuracy & chunking definitions:** High retrieval similarity on near-misses (`0.7005` cosine for London hotel limit) shows retrieval Recall cannot predict support; similarly, fixed-size chunking looks deceptively strong under `any spanned section_id` (`100.0%` R@1) even though dominant-section Recall@1 is `44.2%` and `27.9%` of Rank-1 chunks split the section.
-- **What I would try next:** Re-run multi-seed `HANDBOOK_PATH` evaluations under live LLM inference on higher-quota endpoints and explore safe offline cross-section synthesis.
+## 3.1 Production Retrieval Architecture
+
+The production retrieval system uses a hybrid lexical approach:
+
+**BM25F + Sparse Word/Character TF-IDF + Reciprocal Rank Fusion**
+
+The production BM25F field weights are:
+
+| Field | Weight |
+|---|---:|
+| Title | 3.5 |
+| Policy text | 2.0 |
+| Illustrative examples | 0.4 |
+
+Additional retrieval capabilities include:
+
+- Dynamic abbreviation expansion using Appendix B.
+- Conservative HR terminology synonyms.
+- Dynamic grade-range expansion.
+- Appendix A superseded-policy redirection.
+- Chapter 11 summary-table routing.
+- Multi-clause scoring.
+- One-hop active policy cross-references.
+
+Sparse TF-IDF uses word and character n-grams to improve matching when employee questions use slightly different terminology from the handbook.
+
+**Important distinction:** Sparse word/character TF-IDF is lexical retrieval, not dense neural embedding search.
+
+## 3.2 Comparing Lexical and Dense Retrieval
+
+I conducted a separate offline CPU experiment to compare production lexical retrieval against actual neural embeddings.
+
+To avoid adding heavyweight ML dependencies to the production environment, the embedding experiment ran in an isolated environment:
+
+- Model: `sentence-transformers/all-MiniLM-L6-v2`
+- Embedding dimensions: 384
+- Runtime: CPU
+- Local model loading: `local_files_only=True`
+- Offline execution: `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`
+- Similarity: Cosine similarity
+
+All approaches ranked the same 113 active handbook sections. Appendix A and illustrative examples were excluded.
+
+### Experimental Results (43 Covered Queries)
+
+| Retrieval method | Correct @1 | Recall@1 | Correct @5 | Recall@5 | MRR |
+|---|---:|---:|---:|---:|---:|
+| **BM25F** | 43/43 | **100.0%** | 43/43 | **100.0%** | **1.0000** |
+| Dense embeddings | 39/43 | 90.7% | 43/43 | 100.0% | 0.9457 |
+| BM25F + Dense RRF | 42/43 | 97.7% | 43/43 | 100.0% | 0.9884 |
+
+### Why Dense Retrieval Did Not Win
+
+Dense embeddings were useful for semantic similarity, but several HR-specific queries depended on exact terminology, abbreviations, and policy identifiers.
+
+Examples included:
+
+- WFH policy questions.
+- Doctor's note versus medical certificate.
+- EL monthly accrual.
+- SL annual entitlement.
+
+Without domain-specific abbreviation and synonym expansion, the embedding model ranked some relevant sections below closely related sections.
+
+The hybrid BM25F + Dense RRF approach recovered three of the four dense Rank-1 misses, but introduced one Rank-1 error on the SL abbreviation query.
+
+For that query, BM25F correctly ranked Section 4.3 first, while the dense model ranked Section 4.2 first. Equal-weight RRF allowed the dense ranking to change the final top result.
+
+### Fairness Limitation
+
+This was not a perfectly symmetric comparison:
+
+- BM25F used production query preprocessing, including abbreviation expansion, HR synonyms, and grade-range expansion.
+- Dense retrieval used sanitized raw question text without the same expansion.
+
+This limitation is important when interpreting the results.
+
+## 3.3 Final Retrieval Decision
+
+**Selected approach: Production BM25F + sparse word/character TF-IDF RRF.**
+
+BM25F achieved the strongest measured Rank-1 performance, while sparse TF-IDF provided additional lexical matching signals.
+
+I retained dense embeddings as an isolated research experiment rather than adding them to production.
+
+This decision kept the production system lightweight while prioritizing the exact terminology and structured policy identifiers common in HR questions.
+
+Implementation: `assistant/retrieval.py`
 
 ---
 
-## 6. References
+# 4. Grounded Answer Generation and Hallucination Prevention
 
-- Robertson, S., & Zaragoza, H. (2009). *The Probabilistic Relevance Framework: BM25 and Beyond*. Foundations and Trends in Information Retrieval, 3(4), 333–389.
-- Cormack, G. V., Clarke, C. L. A., & Büttcher, S. (2009). *Reciprocal Rank Fusion outperforms Condorcet and individual Rank Learning Methods*. Proceedings of the 32nd International ACM SIGIR Conference.
-- `sentence-transformers/all-MiniLM-L6-v2` model card (Hugging Face): https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2
-- Project experiment runners and saved measurement outputs: [experiments/chunking_results.json](experiments/chunking_results.json), [experiments/retrieval_results.json](experiments/retrieval_results.json), [experiments/qa_results.json](experiments/qa_results.json), [experiments/run_fresh_hidden_eval.py](experiments/run_fresh_hidden_eval.py), [experiments/fresh_hidden_eval_results.json](experiments/fresh_hidden_eval_results.json), and [README.md](README.md).
+## 4.1 Why Retrieval Scores Are Not Enough
+
+A section can be highly relevant to a question without actually containing the answer.
+
+For example, a question about a hotel allowance in London can retrieve the domestic travel allowance section because it contains the terms "hotel", "allowance", and a grade code.
+
+However, a high similarity score does not establish that the domestic policy applies to London.
+
+I therefore separated retrieval relevance from policy support.
+
+## 4.2 Three-Layer Evidence and Validation Architecture
+
+### Layer 1 — Query Sanitization and Evidence Retrieval
+
+Implementation: `assistant/retrieval.py`
+
+The system:
+
+- Removes adversarial control phrases from retrieval queries.
+- Preserves the employee's meaningful policy terms.
+- Separates relevance ranking from evidence-coverage diagnostics.
+- Calculates coverage and BM25-related signals.
+- Detects outdated-policy references.
+- Retrieves active cross-referenced sections where appropriate.
+
+The retrieved content is evidence for answering, not permission to invent missing policy details.
+
+### Layer 2 — Evidence-Grounded LLM Generation and Validation
+
+Implementation: `assistant/qa.py`
+
+The employee question is passed as untrusted data inside the structured prompt.
+
+The LLM receives relevant active handbook evidence and is instructed to produce a structured response.
+
+The expected JSON structure is:
+
+```json
+{
+  "supported": true,
+  "answer": "The handbook-supported answer.",
+  "section_id": "5.1",
+  "supporting_quotes": [
+    "An exact quotation from the active handbook section."
+  ]
+}
+```
+
+The validation layer checks:
+
+| Validation | Purpose |
+|---|---|
+| JSON structure | Reject malformed or unexpected output |
+| Answer length | Enforce the 800-character limit |
+| Section citation | Require a supplied active policy section |
+| Supporting quotations | Verify exact evidence against the handbook |
+| Numeric grounding | Reject unsupported amounts and calculations |
+| Grade alignment | Prevent answers using another grade's allowance |
+| Policy polarity | Distinguish permitted, prohibited, and excluded cases |
+| Superseded policy protection | Reject outdated policy citations |
+| Example-number protection | Prevent illustrative numbers from becoming policy entitlements |
+
+Supporting quotations must be exact substrings of the active non-example policy evidence. At least one quotation must come from the section being cited.
+
+Numerical claims must be traceable to active policy evidence, validated quotations, or permitted one-step arithmetic.
+
+Numbers appearing only in illustrative `Example:` blocks cannot establish policy entitlements.
+
+If the LLM reports that the question is unsupported, or its response fails validation, the system does not return the unverified answer.
+
+### Layer 3 — Conservative Offline Fallback
+
+When the LLM is unavailable or returns unusable output, the system uses a conservative deterministic fallback.
+
+The fallback checks:
+
+- Unmatched meaningful query terms.
+- Evidence coverage.
+- BM25 relevance per meaningful query term.
+- Multi-section question complexity.
+- Named-location and allowance-table support.
+
+It abstains when the evidence is insufficient.
+
+The exact fallback response is:
+
+```text
+Please ask HR
+```
+
+The output contract is:
+
+```python
+{
+    "answer": "Please ask HR",
+    "section": None
+}
+```
+
+This design allows the assistant to fail safely rather than fabricate an HR policy answer.
+
+---
+
+# 5. Handling Superseded Policies
+
+## 5.1 The Problem
+
+The handbook contains Appendix A with four superseded policies.
+
+These older policies may still be mentioned by employees, but they must never be treated as current entitlements.
+
+Simply excluding Appendix A from normal retrieval is not enough. The assistant must also understand which active policy replaced the old rule.
+
+## 5.2 Implementation
+
+### Handbook Parsing
+
+Implementation: `assistant/handbook.py`
+
+`parse_handbook()` separates Appendix A into:
+
+- `ParsedHandbook.superseded`
+- `ParsedHandbook.superseded_by_id`
+
+Superseded sections are excluded from the active `sections` and `by_id` collections.
+
+The replacement relationships are extracted dynamically from the handbook headings.
+
+| Superseded section | Active replacement |
+|---|---|
+| A.1 | 5.1 |
+| A.2 | 4.2 |
+| A.3 | 7.4 |
+| A.4 | 8.1 |
+
+### Retrieval Redirection
+
+Implementation: `assistant/retrieval.py`
+
+When a question references an old policy, the system detects the outdated-policy cue and redirects retrieval toward the corresponding active replacement section.
+
+Appendix A is not returned as active policy evidence.
+
+### QA Validation
+
+Implementation: `assistant/qa.py`
+
+The validation layer:
+
+- Rejects citations to section IDs beginning with `A.`.
+- Excludes superseded content from active evidence.
+- Checks whether old numerical values are supported only by superseded policies.
+- Requires answers about old policies to be grounded in the active replacement policy when one exists.
+
+This allows the assistant to explain what changed without presenting the outdated rule as current.
+
+---
+
+# 6. Evaluation Methodology and Results
+
+## 6.1 Benchmark Dataset
+
+The original static benchmark contains 49 distinct questions:
+
+| Source | Total questions | Covered | Unsupported |
+|---|---:|---:|---:|
+| `data/sample_qa.json` | 8 | 7 | 1 |
+| `tests/test_custom.py` | 41 | 36 | 5 |
+| **Total** | **49** | **43** | **6** |
+
+The questions cover:
+
+- Direct policy lookups.
+- Paraphrased employee questions.
+- Appendix B abbreviations.
+- Structured Markdown tables.
+- Grade-specific and location-specific conditions.
+- Numerical calculations.
+- Illustrative-example traps.
+- Superseded-policy conflicts.
+- Multi-part questions.
+- Prompt-injection attempts.
+- Unsupported policy requests.
+
+A separate dynamic test, `test_dynamic_unseen_handbook`, checks eight additional probes against synthetic handbook values through an isolated `HANDBOOK_PATH` configuration.
+
+## 6.2 Original Offline QA Evaluation
+
+The original evaluation used a conservative offline fallback by temporarily replacing the LLM call with a simulated runtime error.
+
+All 49 queries exercised the offline path.
+
+| Measure | Result |
+|---|---:|
+| Questions evaluated | 49 |
+| Covered questions | 43 |
+| Unsupported questions | 6 |
+| Correct facts among covered questions | 43/43 |
+| Correct active sections | 43/43 |
+| Unsupported questions safely rejected | 6/6 |
+| False abstentions among covered questions | 0/43 |
+
+All 49 responses passed the output-schema and character-length checks.
+
+The seven covered baseline questions were also manually reviewed because their automated assertions checked only bare numbers and could not independently establish semantic correctness.
+
+This evaluation measures the original deterministic offline behavior. It should not be confused with live LLM answer accuracy.
+
+## 6.3 Live Hidden-Style Evaluation
+
+A separate experiment used 48 hidden-style questions against:
+
+**Model:** `openai/gpt-oss-20b`
+**Provider:** Groq
+**Endpoint:** `https://api.groq.com/openai/v1`
+
+The batch contained:
+
+- 43 supported questions.
+- 5 unsupported questions.
+
+The experiment recorded whether each answer came from live inference or fallback.
+
+### Results
+
+| Measure | Result |
+|---|---:|
+| Total calls | 48 |
+| Live successes | 45 |
+| Fallback calls | 3 |
+| Runtime errors | 3 |
+| Validation rejections | 0 |
+| Other errors | 0 |
+
+For the supported subset:
+
+| Measure | Result |
+|---|---:|
+| Correct sections | 42/43 (97.7%) |
+| Strict fact matches | 40/43 (93.0%) |
+| Semantically accurate answers after manual review | 40/43 live and fallback combined |
+
+For unsupported questions:
+
+| Measure | Result |
+|---|---:|
+| Correct safe fallback | 5/5 (100%) |
+
+The three runtime errors were DNS lookup failures during the batch. They triggered the conservative fallback rather than causing crashes or unsupported answers.
+
+### Rate-Limit and Recovery Testing
+
+A separate 11-question targeted live check completed all 11 questions successfully.
+
+An additional rapid-burst test triggered a real Groq HTTP 429 rate-limit response. The configured retry mechanism recovered automatically after the provider's retry interval.
+
+This experiment highlighted the importance of separating model quality from network reliability and provider rate limits.
+
+## 6.4 Expanded Regression Testing After Subsequent Development
+
+The original test suite was subsequently expanded as additional defects and edge cases were discovered.
+
+The latest reported verification results are:
+
+| Verification | Result |
+|---|---:|
+| QA unit tests | 52 passed |
+| Complete offline test suite | 132 passed |
+| Complete live Ollama test suite | 132 passed |
+| Live custom policy cases | 41/41 passed |
+| Live sample cases | 8/8 passed |
+| `git diff --check` | Exit code 0 |
+
+The live verification used local Ollama with `llama3.2`.
+
+The full live test run took approximately 258 seconds.
+
+**Important:** These results belong to the expanded implementation and test suite. They are separate from the original 49-question offline evaluation and the earlier 48-question Groq hidden-style experiment.
+
+---
+
+# 7. Important Failure Analysis and Engineering Lessons
+
+The experiments revealed several problems that are easy to overlook when building a basic RAG application.
+
+## 7.1 High Retrieval Similarity Does Not Guarantee Policy Support
+
+A London hotel allowance question achieved high similarity against the domestic travel policy.
+
+The section was relevant to hotel allowances and grades, but did not establish that the domestic allowance applied to London.
+
+**Lesson:** Retrieval relevance and policy applicability must be validated separately.
+
+## 7.2 Complete Section Context Matters More Than Small Chunks
+
+Paragraph-level retrieval could return a valid-looking threshold while omitting the prohibition or exception in the next paragraph.
+
+**Lesson:** The system must preserve the full context needed to interpret a policy, not merely retrieve a matching sentence.
+
+## 7.3 Numerical Grounding Requires More Than Keyword Matching
+
+A number can appear in a handbook as:
+
+- A current entitlement.
+- An outdated value.
+- An illustrative example.
+- A table value for another grade.
+- A value belonging to another city or condition.
+
+**Lesson:** Numerical validation must consider where a number appears and what policy conditions apply to it.
+
+## 7.4 Superseded Policies Need Explicit Replacement Handling
+
+Removing old policies from active retrieval prevents direct citation, but employees may still ask about them.
+
+**Lesson:** A reliable assistant should understand the relationship between old and replacement policies rather than simply ignoring old-policy questions.
+
+## 7.5 Model Output Must Be Treated as Untrusted Until Validated
+
+Even when the LLM returns valid JSON, it may produce an incomplete answer, unsupported number, incorrect section, or question echo.
+
+**Lesson:** Structured output alone does not guarantee a correct answer. Evidence validation must happen after generation.
+
+## 7.6 Network Failures Should Not Become Policy Hallucinations
+
+The Groq experiment experienced temporary DNS failures, while the system continued to return safe fallback responses.
+
+**Lesson:** Model availability and policy correctness are different concerns. Runtime failures should not cause the assistant to invent an answer.
+
+---
+
+# 8. Limitations and Future Improvements
+
+The research also identified areas for further improvement.
+
+| Area | Current limitation | Possible next improvement |
+|---|---|---|
+| Cross-section questions | Offline fallback conservatively abstains when multiple sections are needed | Safely support evidence-grounded multi-section synthesis |
+| Dense retrieval | Not integrated into production | Re-evaluate with identical query preprocessing |
+| Evaluation diversity | Original benchmark uses one generated handbook | Run multi-seed tests with additional synthetic handbook versions |
+| Live inference reliability | External provider DNS and quota limits can affect evaluation | Evaluate higher-quota and more reliable inference endpoints |
+| Retrieval evaluation | Recall does not fully measure policy completeness | Add section-completeness and evidence-sufficiency metrics |
+| Model variability | Results can vary across inference runs | Add repeat-run and multi-seed live evaluations |
+
+The most important future direction is improving safe offline handling of cross-section questions without weakening the current abstention and grounding rules.
+
+---
+
+# 9. Final Engineering Decisions
+
+| Component | Selected approach | Reason |
+|---|---|---|
+| Document processing | Numbered-section parsing | Preserves handbook structure |
+| Chunking | Heading-based section chunks | Keeps complete policy context |
+| Primary retrieval | BM25F | Strongest measured Recall@1 |
+| Secondary retrieval signal | Sparse word/character TF-IDF | Improves lexical matching |
+| Result fusion | Reciprocal Rank Fusion | Combines retrieval rankings |
+| Dense embeddings | Isolated research experiment | Did not outperform production lexical retrieval |
+| Answer generation | Evidence-grounded LLM | Generates natural-language answers |
+| Answer validation | Deterministic evidence and numeric checks | Prevents unsupported output |
+| Superseded policies | Active-section redirection | Avoids outdated entitlements |
+| Unsupported questions | Conservative fallback | Avoids fabricated policy answers |
+
+---
+
+# 10. Conclusion
+
+This project was an exercise in building a reliable policy-question-answering system rather than simply connecting a language model to a document.
+
+The experiments showed that chunking decisions directly affect whether important policy conditions survive retrieval. They also showed that dense semantic similarity does not automatically outperform domain-aware lexical retrieval, particularly when policy questions depend on exact grades, abbreviations, section identifiers, and numerical conditions.
+
+The final architecture combines structured handbook parsing, section-level chunking, hybrid lexical retrieval, evidence-grounded generation, deterministic validation, and conservative fallback behavior.
+
+The most important outcome is the emphasis on answer reliability:
+
+- Retrieve the relevant active policy.
+- Preserve the complete rule and its exceptions.
+- Generate only from supplied evidence.
+- Validate the answer before returning it.
+- Abstain when the handbook does not support a response.
+
+The expanded implementation has also been tested against a growing regression suite, including unsupported questions, superseded policies, numerical conditions, and prompt-injection attempts.
+
+**My main takeaway:** In an HR policy assistant, correctness is not just about finding relevant text. It is about proving that the answer is supported by the correct policy, under the correct conditions, before presenting it to an employee.
+
+---
+
+# 11. References
+
+### Research Papers
+
+1. Robertson, S., & Zaragoza, H. (2009). *The Probabilistic Relevance Framework: BM25 and Beyond*. Foundations and Trends in Information Retrieval, 3(4), 333–389.
+2. Cormack, G. V., Clarke, C. L. A., & Büttcher, S. (2009). *Reciprocal Rank Fusion Outperforms Condorcet and Individual Rank Learning Methods*. Proceedings of the 32nd International ACM SIGIR Conference.
+
+### Models and Libraries
+
+- [Sentence Transformers – all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)
+
+### Project Experiment Files
+
+- `experiments/chunking_comparison.py`
+- `experiments/chunking_results.json`
+- `experiments/retrieval_comparison.py`
+- `experiments/retrieval_results.json`
+- `experiments/qa_evaluation.py`
+- `experiments/qa_results.json`
+- `experiments/run_fresh_hidden_eval.py`
+- `experiments/fresh_hidden_eval_results.json`
+
+### Main Implementation
+
+- `assistant/handbook.py`
+- `assistant/retrieval.py`
+- `assistant/qa.py`
+- `assistant/llm.py`
+- `data/handbook.md`
+- `tests/test_custom.py`
+- `tests/test_handbook.py`
+- `tests/test_qa.py`
+- `tests/test_retrieval.py`
+- `tests/test_sample.py`
+
+---
+
+**Report prepared for the AZ4C Level 4 HR Policy Assistant technical evaluation.**

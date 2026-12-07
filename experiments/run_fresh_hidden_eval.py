@@ -29,7 +29,7 @@ DATASET_PATH = ROOT / "experiments" / "fresh_hidden_eval.json"
 DEFAULT_RESULTS_PATH = ROOT / "experiments" / "fresh_hidden_eval_results.json"
 
 _REQUIRED_FALLBACK_PHRASE = "please ask hr"
-_CANONICAL_FALLBACK_TEXT = "The handbook does not cover this. Please ask HR."
+_CANONICAL_FALLBACK_TEXT = "Please ask HR"
 
 
 def normalize_text(text: str) -> str:

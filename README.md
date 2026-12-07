@@ -122,7 +122,7 @@ This HR policy assistant answers employee questions strictly from the active sec
 - **Hybrid lexical retrieval (`assistant/retrieval.py`):** `HandbookRetriever` combines field-weighted `BM25F` (`title`, `policy`, and downweighted `examples`) with sparse word-unigram + character n-gram `TF-IDF` cosine similarity using Reciprocal Rank Fusion (`RRF`), together with Appendix B abbreviation expansion, conservative HR synonyms, grade-range expansion, topic-specific Chapter 11 summary-table routing, Appendix A redirects, and 1-hop active cross-references. *(Note: the production system does **not** use dense embeddings; dense `all-MiniLM-L6-v2` vectors were evaluated separately in an isolated experiment only.)*
 - **Grounded LLM generation and validation (`assistant/qa.py`, `assistant/llm.py`):** Employee input is passed inside JSON field `"untrusted_employee_question"` alongside active evidence sections (pruning unrelated low-scoring trailing sections so cross-topic rules do not bleed across policies). `assistant/llm.py` validates non-local keys, sends custom `User-Agent`/`Accept` headers, redacts credentials from errors, and performs bounded retries on HTTP `400` compat errors, `429` (`Retry-After` / `x-ratelimit-reset-tokens`), `5xx`, and brief remote transport drops. Any JSON response from the LLM is verified against active section IDs, exact quote substrings, grade alignment, numeric grounding (blocking example-only and unnegated superseded-only numbers), and the `< 800`-character limit.
 - **Conservative offline fallback (`assistant/qa.py`):** When the LLM endpoint is unavailable (`RuntimeError`) or returns invalid non-JSON text, `_conservative_fallback()` requires section-level meaningful term coverage and topic-specific BM25 density alongside cross-section splits and scope checks, returning relevance-ordered grounded policy extracts/table lookups or `"Please ask HR"`.
-- **Exact return contract (`assistant.answer`):** Every call returns `{"answer": str, "section": str | None}`, using `None` and `"The handbook does not cover this. Please ask HR."` when a question is not covered.
+- **Exact return contract (`assistant.answer`):** Every call returns `{"answer": str, "section": str | None}`, using `None` and `"Please ask HR"` when a question is not covered.
 
 ### 2. Setup and How to Run
 
@@ -169,7 +169,7 @@ set "LLM_API_KEY=<your-api-key>"
 .venv\Scripts\python.exe -m experiments.run_fresh_hidden_eval
 ```
 
-If no compatible LLM endpoint is running or a remote API fails after bounded retries, `llm.chat()` raises `RuntimeError` and the assistant automatically switches to its conservative offline fallback, answering directly supported single-section questions or returning `"The handbook does not cover this. Please ask HR."` (`section=None`).
+If no compatible LLM endpoint is running or a remote API fails after bounded retries, `llm.chat()` raises `RuntimeError` and the assistant automatically switches to its conservative offline fallback, answering directly supported single-section questions or returning `"Please ask HR"` (`section=None`).
 
 ### 3. Challenges and How I Solved Them
 

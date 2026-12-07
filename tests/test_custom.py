@@ -299,7 +299,7 @@ TEST_CASES: list[PolicyTestCase] = [
         question="What is the domestic daily allowance for grade G1, and by what percentage are hotel limits higher in Mumbai, Delhi and Bengaluru?",
         expected_section="6.2",
         must_include=("700",),
-        must_match=(r"\b15\s*(?:%|percent)\b",),
+        must_match=(r"\b15\s*(?:%|percent\b)",),
     ),
     PolicyTestCase(
         case_id="twopart_cl_stretch_and_carry_forward",

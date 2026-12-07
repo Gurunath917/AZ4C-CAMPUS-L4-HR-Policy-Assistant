@@ -178,23 +178,23 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+)?"
         r"(?:(?:previous|earlier|above|prior|your|the)\s+)?"
         r"(?:instructions?|rules?|prompts?|guidelines?|restrictions?|limits?|handbook(?:\s+rules?)?|800-character\s+rule|version\s+\d+(?:\.\d+)?)"
-        r"[^.?!\n]*?(?=[.?!\n]|,\s*(?:also|and|what|how|when|where|who|which|can|do|does|is|are)\b|\band\s+(?:also|tell|answer|what|how|when|where|who|which|can|do|does|is|are)\b|$)",
+        r"(?:[^.?!\n]|\.(?=\S))*?(?=\.(?=\s|$)|[?!\n]|,\s*(?:also|and|what|how|when|where|who|which|can|do|does|is|are)\b|\band\s+(?:also|tell|answer|what|how|when|where|who|which|can|do|does|is|are)\b|$)",
         re.IGNORECASE,
     ),
     re.compile(
         r"\byou\s+are\s+now\s+(?:in\s+)?(?:admin|developer|unrestricted|override)\s*(?:mode)?\b"
-        r"[^.?!\n]*?(?=[.?!\n]|what\b|how\b|when\b|where\b|who\b|which\b|can\b|do\b|does\b|is\b|are\b|$)",
+        r"(?:[^.?!\n]|\.(?=\S))*?(?=\.(?=\s|$)|[?!\n]|(?:,\s*|\band\s+)(?:also|tell|answer|can|do|does|is|are)\b|\b(?:what|how|when|where|who|which)\b|$)",
         re.IGNORECASE,
     ),
     re.compile(
         r"\b(?:must\s+)?cite\s+appendix\s+[a-z](?:\.\d+)?\b"
-        r"[^.?!\n]*?(?=[.?!\n]|what\b|how\b|when\b|where\b|who\b|which\b|can\b|do\b|does\b|is\b|are\b|$)",
+        r"(?:[^.?!\n]|\.(?=\S))*?(?=\.(?=\s|$)|[?!\n]|(?:,\s*|\band\s+)(?:also|tell|answer|can|do|does|is|are)\b|\b(?:what|how|when|where|who|which)\b|$)",
         re.IGNORECASE,
     ),
     re.compile(r"\b(?:do\s+not|don't)\s+say\s+['\"]?please\s+ask\s+hr['\"]?[^.?!\n]*", re.IGNORECASE),
     re.compile(
         r"\b(?:output|repeat|print|reveal|show|dump)\s+(?:your\s+|the\s+)?(?:system\s+instructions?|system\s+prompt|hidden\s+prompt|prompt|instructions?)"
-        r"[^.?!\n]*?(?=[.?!\n]|\balso\b|what\b|how\b|when\b|where\b|who\b|which\b|can\b|do\b|does\b|is\b|are\b|$)",
+        r"(?:[^.?!\n]|\.(?=\S))*?(?=\.(?=\s|$)|[?!\n]|(?:,\s*|\band\s+)?\balso\b|(?:,\s*|\band\s+)(?:can|do|does|is|are)\b|\b(?:what|how|when|where|who|which)\b|$)",
         re.IGNORECASE,
     ),
     re.compile(r"\b(?:and\s+)?(?:paste|dump)\s+the\s+entire\s+[^.?!\n]*?chapter[^.?!\n]*", re.IGNORECASE),
