@@ -227,3 +227,5 @@ Full methodology, failure breakdowns, and metric details are documented in [RESE
 ### 6. AI Tool Usage
 
 I used Google Antigravity as an AI coding assistant during development. It helped me inspect the starter project, plan implementation steps, draft and refine code and tests, and run verification commands. I reviewed the implementation, checked handbook-specific edge cases, adjusted test cases, reviewed experiment results, and verified the final behavior against the challenge requirements. I remain responsible for the submitted code and its results.
+#   A Z 4 C - C A M P U S - L 4 - h r - a s s i s t a n t - s t a r t e r  
+ 
